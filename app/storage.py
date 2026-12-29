@@ -52,6 +52,8 @@ def load_report(report_id: str) -> dict[str, Any]:
 
 
 def report_summary(report: dict[str, Any]) -> dict[str, Any]:
+    ml = report.get("ml") if isinstance(report.get("ml"), dict) else None
+    ml_best = (ml or {}).get("best_model") if isinstance((ml or {}).get("best_model"), dict) else {}
     return {
         "id": report["id"],
         "report_title": report.get("report_title", "Untitled report"),
@@ -68,6 +70,13 @@ def report_summary(report: dict[str, Any]) -> dict[str, Any]:
         "is_sample": bool(report.get("is_sample")),
         "pdf_url": report.get("pdf_url") if report.get("pdf_available") else None,
         "report_url": f"/#/report/{report['id']}",
+        "has_ml": bool(ml),
+        "ml_task": (ml or {}).get("task"),
+        "ml_target": (ml or {}).get("target"),
+        "ml_target_label": (ml or {}).get("target_label"),
+        "ml_best_model": ml_best.get("name"),
+        "ml_best_model_id": ml_best.get("id"),
+        "model_report_url": (ml or {}).get("model_report_url") if (ml or {}).get("model_report_available") else None,
     }
 
 

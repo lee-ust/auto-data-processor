@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from . import __version__
 from .config import (
@@ -22,8 +25,17 @@ from .config import (
 )
 from .ingest import DataError
 from .llm import ollama_status
+from .ml_engine import MLDataError, MODEL_SPECS
 from .samples import SAMPLES, ensure_samples, sample_catalog
-from .service import build_report, build_sample_report
+from .service import (
+    add_model_to_report,
+    build_report,
+    build_sample_report,
+    get_ml_options,
+    normalize_ml_config,
+    preview_from_bytes,
+    preview_sample,
+)
 from .storage import (
     ReportNotFound,
     delete_report,
@@ -39,6 +51,46 @@ logging.basicConfig(
     format="%(asctime)s  %(levelname)-7s %(name)s  %(message)s",
 )
 logger = logging.getLogger("lumen")
+
+
+class SampleReportOptions(BaseModel):
+    ml_enabled: bool = False
+    ml_target: str | None = None
+    ml_task: str = "auto"
+    ml_positive_class: str | None = None
+
+
+class ModelRequest(BaseModel):
+    target: str
+    task: str = "auto"
+    positive_class: str | None = None
+
+
+_SAFE_DOWNLOAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _download_name(name: str | None, fallback: str) -> str:
+    cleaned = _SAFE_DOWNLOAD_RE.sub("_", str(name or "")).strip("._")
+    return cleaned[:120] or fallback
+
+
+async def _read_upload_limited(upload: UploadFile) -> tuple[str, bytes]:
+    filename = Path(upload.filename or "upload").name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise DataError("Unsupported file type. Upload a .csv, .tsv, .xlsx, or .xls file.")
+    chunks = bytearray()
+    while True:
+        chunk = await upload.read(1024 * 1024)
+        if not chunk:
+            break
+        chunks.extend(chunk)
+        if len(chunks) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="The file is larger than the 50 MB upload limit.")
+    await upload.close()
+    if not chunks:
+        raise DataError("The uploaded file is empty.")
+    return filename, bytes(chunks)
 
 
 @asynccontextmanager
@@ -71,6 +123,11 @@ async def security_headers(request: Request, call_next):
 
 @app.exception_handler(DataError)
 async def data_error_handler(_: Request, exc: DataError):
+    return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(MLDataError)
+async def ml_data_error_handler(_: Request, exc: MLDataError):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
@@ -110,6 +167,7 @@ async def favicon():
 @app.get("/api/health")
 async def health():
     ollama = ollama_status()
+    algorithm_count = len({mid for task in ("classification", "regression") for mid in MODEL_SPECS[task]})
     return {
         "status": "ok",
         "name": APP_NAME,
@@ -117,6 +175,11 @@ async def health():
         "ollama": ollama,
         "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
         "accepted_extensions": sorted(ALLOWED_EXTENSIONS),
+        "ml": {
+            "available": True,
+            "tasks": ["classification", "regression"],
+            "algorithm_count": algorithm_count,
+        },
     }
 
 
@@ -125,54 +188,89 @@ async def samples():
     return {"samples": sample_catalog()}
 
 
+@app.post("/api/preview")
+async def preview_upload(
+    file: UploadFile = File(...),
+    sheet: str | None = Form(default=None),
+):
+    """Inspect a file and return target options before committing to a report."""
+    filename, data = await _read_upload_limited(file)
+    sheet_value = sheet.strip() if isinstance(sheet, str) and sheet.strip() else None
+    logger.info("Previewing upload %s (%d bytes)", filename, len(data))
+    return await run_in_threadpool(functools.partial(preview_from_bytes, data, filename, sheet=sheet_value))
+
+
+@app.get("/api/samples/{sample_key}/preview")
+async def preview_sample_dataset(sample_key: str):
+    if sample_key not in SAMPLES:
+        raise HTTPException(status_code=404, detail="Sample dataset not found.")
+    return await run_in_threadpool(preview_sample, sample_key)
+
+
 @app.post("/api/reports")
 async def create_report(
     file: UploadFile = File(...),
     sheet: str | None = Form(default=None),
+    ml_enabled: str | None = Form(default=None),
+    ml_target: str | None = Form(default=None),
+    ml_task: str | None = Form(default=None),
+    ml_positive_class: str | None = Form(default=None),
 ):
-    filename = Path(file.filename or "upload").name
-    suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_EXTENSIONS:
-        raise DataError(
-            "Unsupported file type. Upload a .csv, .tsv, .xlsx, or .xls file."
-        )
-    chunks = bytearray()
-    while True:
-        chunk = await file.read(1024 * 1024)
-        if not chunk:
-            break
-        chunks.extend(chunk)
-        if len(chunks) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="The file is larger than the 50 MB upload limit.")
-    await file.close()
-    if not chunks:
-        raise DataError("The uploaded file is empty.")
-    data = bytes(chunks)
+    filename, data = await _read_upload_limited(file)
     sheet_value = sheet.strip() if isinstance(sheet, str) and sheet.strip() else None
-    logger.info("Analysing upload %s (%d bytes)", filename, len(data))
-    report = build_report(data, filename, sheet=sheet_value)
+    ml_config = normalize_ml_config(
+        ml_enabled=ml_enabled,
+        ml_target=ml_target,
+        ml_task=ml_task,
+        ml_positive_class=ml_positive_class,
+    )
     logger.info(
-        "Report %s ready: %s tests, %s significant; planner=%s",
+        "Analysing upload %s (%d bytes), ml=%s",
+        filename,
+        len(data),
+        (ml_config or {}).get("target") if ml_config else "off",
+    )
+    report = await run_in_threadpool(
+        functools.partial(build_report, data, filename, sheet=sheet_value, ml_config=ml_config)
+    )
+    logger.info(
+        "Report %s ready: %s tests, %s significant; planner=%s; ml=%s",
         report["id"],
         report["significance"]["n_tests"],
         report["significance"]["n_significant"],
         report["model"]["source"],
+        (report.get("ml") or {}).get("best_model", {}).get("name", "off"),
     )
     return report
 
 
 @app.post("/api/samples/{sample_key}/reports")
-async def create_sample_report(sample_key: str):
+async def create_sample_report(
+    sample_key: str,
+    options: SampleReportOptions | None = Body(default=None),
+):
     if sample_key not in SAMPLES:
         raise HTTPException(status_code=404, detail="Sample dataset not found.")
-    logger.info("Analysing sample %s", sample_key)
-    report = build_sample_report(sample_key)
+    opts = options or SampleReportOptions()
+    ml_config = normalize_ml_config(
+        ml_enabled=opts.ml_enabled,
+        ml_target=opts.ml_target,
+        ml_task=opts.ml_task,
+        ml_positive_class=opts.ml_positive_class,
+    )
     logger.info(
-        "Sample report %s ready: %s tests, %s significant; planner=%s",
+        "Analysing sample %s, ml=%s",
+        sample_key,
+        (ml_config or {}).get("target") if ml_config else "off",
+    )
+    report = await run_in_threadpool(functools.partial(build_sample_report, sample_key, ml_config=ml_config))
+    logger.info(
+        "Sample report %s ready: %s tests, %s significant; planner=%s; ml=%s",
         report["id"],
         report["significance"]["n_tests"],
         report["significance"]["n_significant"],
         report["model"]["source"],
+        (report.get("ml") or {}).get("best_model", {}).get("name", "off"),
     )
     return report
 
@@ -186,6 +284,33 @@ async def reports_index():
 @app.get("/api/reports/{report_id}")
 async def get_report(report_id: str):
     return load_report(report_id)
+
+
+@app.get("/api/reports/{report_id}/ml-options")
+async def report_ml_options(report_id: str):
+    return await run_in_threadpool(get_ml_options, report_id)
+
+
+@app.post("/api/reports/{report_id}/model")
+async def train_report_model(report_id: str, body: ModelRequest):
+    logger.info("Training predictive model for report %s: target=%r task=%r", report_id, body.target, body.task)
+    report = await run_in_threadpool(
+        functools.partial(
+            add_model_to_report,
+            report_id,
+            target=body.target,
+            task=body.task,
+            positive_class=body.positive_class,
+        )
+    )
+    logger.info(
+        "Model ready for report %s: %s (%s; %s)",
+        report_id,
+        (report.get("ml") or {}).get("target"),
+        (report.get("ml") or {}).get("task"),
+        (report.get("ml") or {}).get("best_model", {}).get("name"),
+    )
+    return report
 
 
 @app.delete("/api/reports/{report_id}")
@@ -213,7 +338,42 @@ async def get_pdf(report_id: str):
     )
 
 
-_CHART_FILE_RE = re.compile(r"^chart_\d+_[a-z]+\.png$")
+@app.get("/api/reports/{report_id}/model-report.pdf")
+async def get_model_pdf(report_id: str):
+    report = load_report(report_id)
+    ml = report.get("ml") if isinstance(report.get("ml"), dict) else None
+    path = report_dir(report_id) / "model_report.pdf"
+    if not ml or not ml.get("model_report_available") or not path.exists():
+        raise HTTPException(status_code=404, detail="A model performance PDF is not available for this report.")
+    base = safe_pdf_name(report)
+    filename = base[:-4] + "_model_report.pdf" if base.lower().endswith(".pdf") else base + "_model_report.pdf"
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=filename,
+        headers={"Cache-Control": "private, max-age=0, must-revalidate"},
+    )
+
+
+@app.get("/api/reports/{report_id}/model.joblib")
+async def get_model_artifact(report_id: str):
+    report = load_report(report_id)
+    ml = report.get("ml") if isinstance(report.get("ml"), dict) else None
+    path = report_dir(report_id) / "models" / "best_model.joblib"
+    if not ml or not path.is_file():
+        raise HTTPException(status_code=404, detail="No trained model artifact is available for this report.")
+    requested = (ml.get("model_file") or {}).get("name") or "lumen_model.joblib"
+    if not str(requested).lower().endswith(".joblib"):
+        requested = "lumen_model.joblib"
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=_download_name(requested, f"lumen_model_{report_id}.joblib"),
+        headers={"Cache-Control": "private, max-age=0, must-revalidate"},
+    )
+
+
+_CHART_FILE_RE = re.compile(r"^(chart_\d+_[a-z]+|ml_\d+_[a-z_]+)\.png$")
 
 
 @app.get("/api/reports/{report_id}/charts/{filename}")

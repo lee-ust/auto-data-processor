@@ -207,6 +207,35 @@
     return num(value, digits) + '%';
   }
 
+  // Fixed-decimal number with thousands separators and a true minus sign.
+  function fixedNum(value, digits = 3) {
+    if (!isTrueNumber(value)) return '—';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    const parts = Math.abs(n).toFixed(digits).split('.');
+    const whole = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    const body = parts.length > 1 ? whole + '.' + parts[1] : whole;
+    const isZero = Number(Math.abs(n).toFixed(digits)) === 0;
+    return (n < 0 && !isZero ? '\u2212' : '') + body;
+  }
+
+  // Mirrors the model-report formatter: percent = fraction, percent_plain = already a %.
+  function formatMetricValue(value, format) {
+    if (!isTrueNumber(value)) return '—';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    if (format === 'percent') return fixedNum(n * 100, 1) + '%';
+    if (format === 'percent_plain') return fixedNum(n, 1) + '%';
+    if (format === 'decimal3') return fixedNum(n, 3);
+    if (format === 'number') {
+      const abs = Math.abs(n);
+      if (abs >= 1000) return fixedNum(n, 0);
+      if (abs >= 10) return fixedNum(n, 2);
+      return fixedNum(n, 3);
+    }
+    return fixedNum(n, 3);
+  }
+
   function fmtBytes(bytes) {
     if (!isTrueNumber(bytes)) return '—';
     const n = Number(bytes);
@@ -313,6 +342,227 @@
   };
   const KIND_NAMES = { group: 'Group comparison', association: 'Association', correlation: 'Correlation' };
   const COLUMN_KIND_NAMES = { numeric: 'Numeric', categorical: 'Categorical', datetime: 'Date / time', date: 'Date / time', text: 'Text', boolean: 'Boolean' };
+  const TASK_LABELS = { classification: 'Classification', regression: 'Regression' };
+  const TASK_SOURCE_LABELS = { ai: 'AI-detected', user: 'Your choice', heuristic: 'Rules heuristic' };
+  const MODELS_SOURCE_LABELS = { ai: 'Local model', 'ai+fallback': 'Model + rules fallback', rules: 'Rules shortlist' };
+
+  function taskLabel(task) {
+    return TASK_LABELS[str(task).toLowerCase()] || (nonEmpty(task) ? str(task) : '');
+  }
+
+  function taskSourceLabel(source) {
+    return TASK_SOURCE_LABELS[str(source).toLowerCase()] || (nonEmpty(source) ? str(source) : 'Not recorded');
+  }
+
+  function modelsSourceLabel(source) {
+    return MODELS_SOURCE_LABELS[str(source).toLowerCase()] || (nonEmpty(source) ? str(source) : 'Not recorded');
+  }
+
+  function plannerSourceLabel(source) {
+    const s = str(source).toLowerCase();
+    if (s === 'ollama') return 'Local model';
+    if (s === 'ollama+fallback') return 'Local model + rules fallback';
+    if (s === 'rules') return 'Rules fallback';
+    return nonEmpty(source) ? str(source) : 'Rules fallback';
+  }
+
+  function mlKindLabel(kind) {
+    return COLUMN_KIND_NAMES[str(kind).toLowerCase()] || (nonEmpty(kind) ? str(kind) : 'Column');
+  }
+
+  /* ---------- Predictive modelling: options helpers -------------------------- */
+  function mlOptionsShape(data) {
+    const o = obj(data);
+    const columns = arr(o.columns)
+      .filter((c) => c && typeof c === 'object' && nonEmpty(c.name))
+      .map((c) => Object.assign({}, c, {
+        eligible_tasks: arr(c.eligible_tasks).filter((t) => t === 'classification' || t === 'regression'),
+        classes: arr(c.classes),
+      }));
+    return {
+      rows: o.rows,
+      columns,
+      ml_ready: o.ml_ready === true,
+      suggested_target: nonEmpty(o.suggested_target) ? o.suggested_target : '',
+      suggested_task: nonEmpty(o.suggested_task) ? o.suggested_task : '',
+      notes: arr(o.notes).filter(nonEmpty),
+    };
+  }
+
+  function mlEligibleColumns(options) {
+    return arr(obj(options).columns).filter((c) => c.eligible !== false && arr(c.eligible_tasks).length > 0);
+  }
+
+  function mlColumnFor(options, name) {
+    if (!nonEmpty(name)) return null;
+    return arr(obj(options).columns).find((c) => c.name === name) || null;
+  }
+
+  function mlRecommendedTask(col) {
+    if (!col) return null;
+    const eligible = arr(col.eligible_tasks);
+    if (eligible.length === 1) return eligible[0];
+    if (eligible.includes('classification') && eligible.includes('regression')) {
+      return str(col.kind).toLowerCase() === 'numeric' ? 'regression' : 'classification';
+    }
+    return eligible[0] || null;
+  }
+
+  function mlDefaultSelection(options) {
+    const eligible = mlEligibleColumns(options);
+    const suggested = mlColumnFor(options, options.suggested_target);
+    const col = suggested && eligible.includes(suggested) ? suggested : (eligible[0] || null);
+    return { target: col ? col.name : '', task: 'auto', positiveClass: '' };
+  }
+
+  function mlPositiveClassRelevant(col, task) {
+    if (!col) return false;
+    const effective = task === 'auto' ? mlRecommendedTask(col) : task;
+    return effective === 'classification' && arr(col.eligible_tasks).includes('classification') && arr(col.classes).length === 2;
+  }
+
+  function mlNormalizeSelection(options, selection) {
+    const s = obj(selection);
+    const eligible = mlEligibleColumns(options);
+    let col = mlColumnFor(options, s.target);
+    if (col && !eligible.includes(col)) col = null;
+    if (!col) col = eligible[0] || null;
+    let task = str(s.task, 'auto');
+    if (task !== 'auto' && (!col || !arr(col.eligible_tasks).includes(task))) task = 'auto';
+    let positiveClass = str(s.positiveClass);
+    if (!mlPositiveClassRelevant(col, task) || !arr(col.classes).includes(positiveClass)) positiveClass = '';
+    return { target: col ? col.name : '', task, positiveClass };
+  }
+
+  function mlInfoCopy(task) {
+    const scope = 'The target is predicted from the remaining columns, and final scores are measured on a held-out test set.';
+    if (task === 'classification') {
+      return 'Lumen compares classifiers by cross-validated ROC AUC, then reports accuracy, ROC AUC, F1 and a confusion matrix. ' + scope;
+    }
+    if (task === 'regression') {
+      return 'Lumen compares regressors by cross-validated R², then reports R², RMSE, MAE, predicted-vs-actual and residual plots. ' + scope;
+    }
+    return 'Lumen compares classifiers by cross-validated ROC AUC or regressors by cross-validated R², depending on the target, then reports held-out test metrics. ' + scope;
+  }
+
+  function mlNotesList(notes, cls = '') {
+    return el('ul', { class: 'ml-notes' + (cls ? ' ' + cls : '') },
+      arr(notes).filter(nonEmpty).map((note) => el('li', {}, icon('info', 13), el('span', { text: note })))
+    );
+  }
+
+  function mlColumnOptionText(col) {
+    const label = nonEmpty(col.label) ? col.label : str(col.name);
+    const rawDiffers = nonEmpty(col.name) && label.toLowerCase() !== str(col.name).toLowerCase();
+    return rawDiffers ? label + ' (' + col.name + ')' : label;
+  }
+
+  // Shared target/task/positive-class chooser, used on the home card and in report training forms.
+  function buildMlChooser(prefix, options, selection, onChange, opts = {}) {
+    const sel = mlNormalizeSelection(options, selection);
+    const eligible = mlEligibleColumns(options);
+    const col = mlColumnFor(options, sel.target);
+    const recommended = mlRecommendedTask(col);
+    const effective = sel.task === 'auto' ? recommended : sel.task;
+    const ids = {
+      target: prefix + '-target',
+      task: prefix + '-task',
+      positive: prefix + '-positive-class',
+      reason: prefix + '-target-reason',
+      taskHelp: prefix + '-task-help',
+      positiveHelp: prefix + '-positive-help',
+      info: prefix + '-info',
+    };
+
+    const targetSelect = el('select', {
+      class: 'ml-select', id: ids.target, name: 'target', 'aria-describedby': ids.reason,
+    });
+    if (!eligible.length) targetSelect.append(el('option', { value: '', text: 'No eligible targets' }));
+    for (const c of eligible) targetSelect.append(el('option', { value: c.name, text: mlColumnOptionText(c) }));
+    targetSelect.value = sel.target;
+    targetSelect.addEventListener('change', () => {
+      const nextTarget = targetSelect.value;
+      const nextCol = mlColumnFor(options, nextTarget);
+      const keepTask = sel.task !== 'auto' && nextCol && arr(nextCol.eligible_tasks).includes(sel.task);
+      onChange({ target: nextTarget, task: keepTask ? sel.task : 'auto', positiveClass: '' });
+    });
+
+    const taskSelect = el('select', {
+      class: 'ml-select', id: ids.task, name: 'task', 'aria-describedby': ids.taskHelp + ' ' + ids.info,
+    });
+    taskSelect.append(el('option', {
+      value: 'auto',
+      text: 'Auto (recommended) — ' + (taskLabel(recommended) || 'let Lumen decide'),
+    }));
+    for (const task of arr(col && col.eligible_tasks)) {
+      taskSelect.append(el('option', { value: task, text: taskLabel(task) }));
+    }
+    taskSelect.value = arr(col && col.eligible_tasks).includes(sel.task) ? sel.task : 'auto';
+    taskSelect.addEventListener('change', () => {
+      const nextTask = taskSelect.value;
+      const keepPositive = mlPositiveClassRelevant(col, nextTask) ? sel.positiveClass : '';
+      onChange({ target: sel.target, task: nextTask, positiveClass: keepPositive });
+    });
+
+    const reason = el('p', { class: 'ml-reason', id: ids.reason },
+      col && col.suggested === true ? el('span', { class: 'ml-flag', text: 'Suggested' }) : null,
+      el('span', { class: 'ml-kind', text: col ? mlKindLabel(col.kind) : 'Target' }),
+      el('span', { text: col && nonEmpty(col.reason) ? col.reason : 'Eligible prediction target.' })
+    );
+
+    const taskHelp = el('p', { class: 'field-help ml-help', id: ids.taskHelp, text: recommended
+      ? 'Auto uses the recommended task for this target: ' + taskLabel(recommended) + '.'
+      : 'Auto lets Lumen choose a task the target supports.' });
+
+    const fieldRow = el('div', { class: 'ml-field-row' },
+      el('div', { class: 'ml-field' },
+        el('label', { class: 'field-label', for: ids.task, text: 'Task' }),
+        taskSelect,
+        taskHelp
+      )
+    );
+
+    if (col && mlPositiveClassRelevant(col, sel.task)) {
+      const suggestedClass = nonEmpty(col.suggested_positive_class) ? str(col.suggested_positive_class) : '';
+      const positiveSelect = el('select', {
+        class: 'ml-select', id: ids.positive, name: 'positive_class', 'aria-describedby': ids.positiveHelp,
+      });
+      positiveSelect.append(el('option', {
+        value: '',
+        text: suggestedClass ? 'Auto — ' + suggestedClass : 'Auto',
+      }));
+      for (const cls of arr(col.classes)) positiveSelect.append(el('option', { value: cls, text: str(cls) }));
+      positiveSelect.value = arr(col.classes).includes(sel.positiveClass) ? sel.positiveClass : '';
+      positiveSelect.addEventListener('change', () => {
+        onChange({ target: sel.target, task: sel.task, positiveClass: positiveSelect.value });
+      });
+      fieldRow.append(el('div', { class: 'ml-field' },
+        el('label', { class: 'field-label', for: ids.positive, text: 'Positive class' }),
+        positiveSelect,
+        el('p', { class: 'field-help ml-help', id: ids.positiveHelp, text: suggestedClass
+          ? 'Auto uses the suggested positive class: ' + suggestedClass + '.'
+          : 'Choose which class the binary metrics describe.' })
+      ));
+    }
+    fieldRow.classList.toggle('is-single', fieldRow.children.length < 2);
+
+    const info = el('div', { class: 'ml-info', id: ids.info },
+      el('span', { class: 'ml-info-icon', 'aria-hidden': 'true' }, icon('info', 15)),
+      el('p', { text: mlInfoCopy(effective) })
+    );
+
+    const node = el('div', { class: 'ml-form' },
+      el('div', { class: 'ml-field' },
+        el('label', { class: 'field-label', for: ids.target, text: 'Target' }),
+        targetSelect,
+        reason
+      ),
+      fieldRow,
+      info,
+      opts.showNotes && arr(options.notes).length ? mlNotesList(options.notes) : null
+    );
+    return node;
+  }
 
   function originInfo(source) {
     const s = str(source).toLowerCase();
@@ -412,11 +662,19 @@
     healthLoading: false,
     samples: null,
     samplesStatus: 'idle',
-    report: { controller: null, scrollCleanup: null, data: null, id: null },
+    report: { controller: null, scrollCleanup: null, data: null, id: null, mlOptions: null, mlOptionsFor: null },
     home: {
       recentController: null,
       samplesController: null,
       file: null,
+      selectedSample: null,
+      preview: null,
+      previewStatus: 'idle',
+      previewError: '',
+      previewSeq: 0,
+      previewController: null,
+      previewSheet: '',
+      ml: { enabled: false, target: '', task: 'auto', positiveClass: '' },
       recentReports: [],
       timers: [],
     },
@@ -620,6 +878,8 @@
     state.report.scrollCleanup = null;
     state.report.data = null;
     state.report.id = null;
+    state.report.mlOptions = null;
+    state.report.mlOptionsFor = null;
 
     if (state.home.recentController) {
       try { state.home.recentController.abort(); } catch (e) { /* ignore */ }
@@ -629,9 +889,19 @@
       try { state.home.samplesController.abort(); } catch (e) { /* ignore */ }
       state.home.samplesController = null;
     }
+    if (state.home.previewController) {
+      try { state.home.previewController.abort(); } catch (e) { /* ignore */ }
+      state.home.previewController = null;
+    }
+    state.home.previewSeq += 1;
     for (const t of state.home.timers) clearTimeout(t);
     state.home.timers = [];
     state.home.file = null;
+    state.home.selectedSample = null;
+    state.home.preview = null;
+    state.home.previewStatus = 'idle';
+    state.home.previewError = '';
+    state.home.ml = { enabled: false, target: '', task: 'auto', positiveClass: '' };
     state.home.recentReports = [];
     closeDialogs();
   }
@@ -733,6 +1003,8 @@
           el('p', { class: 'field-help', id: 'sheet-help', text: "For .xlsx and .xls files. Leave blank to use the workbook's first sheet." })
         )
       ),
+      el('div', { class: 'ml-setup', id: 'ml-setup', hidden: true, 'aria-labelledby': 'ml-setup-label' }),
+      el('p', { class: 'sample-note', id: 'sample-note', hidden: true }),
       el('p', { class: 'form-error', id: 'upload-error', role: 'alert', hidden: true }),
       el('button', { type: 'submit', id: 'run-btn', class: 'btn btn-ink btn-lg btn-block', disabled: true },
         icon('spark', 18), el('span', { class: 'btn-label', text: 'Run analysis' }))
@@ -766,7 +1038,7 @@
             el('span', { class: 'line' }, 'to statistical'),
             el('span', { class: 'line' }, el('em', { class: 'accent', text: 'clarity.' }))
           ),
-          el('p', { class: 'hero-lede', text: "Upload a CSV or Excel file. A local AI plans the analysis, Lumen runs assumption-aware tests and builds the figures, then composes a clear, board-ready report — right here on your machine." }),
+          el('p', { class: 'hero-lede', text: "Upload a CSV or Excel file. A local AI plans the analysis, Lumen runs assumption-aware tests and builds the figures, then composes a clear, board-ready report — right here on your machine. Add an optional predictive model when you want one." }),
           el('div', { class: 'hero-actions' },
             el('a', { class: 'btn btn-coral btn-lg', href: '#upload', 'data-scroll': 'upload' }, 'Start an analysis', icon('arrowDown', 18)),
             el('a', { class: 'link-arrow', href: '#method', 'data-scroll': 'method' }, 'See how it works', icon('arrowDown', 16))
@@ -855,7 +1127,7 @@
     const steps = [
       { n: '01', title: 'Upload your table', copy: 'Drop in a CSV, TSV, or Excel workbook up to 50 MB. Files are read by the local service — never sent to a cloud.' },
       { n: '02', title: 'Lumen plans the analysis', copy: 'A local model reads types, labels, and distributions, then proposes roles, comparisons, and tests. Conservative rules fill any gaps.' },
-      { n: '03', title: 'Rigour, run', copy: 'Lumen screens assumptions, computes effect sizes and sensitivity checks, and controls false discoveries with Benjamini–Hochberg.' },
+      { n: '03', title: 'Rigour, run', copy: 'Lumen screens assumptions, computes effect sizes and sensitivity checks, and controls false discoveries with Benjamini–Hochberg. Opt in to compare predictive models and explain the winner.' },
       { n: '04', title: 'Read, download, share', copy: 'Scan the findings and figures on screen, then take the typeset PDF with you. Reports stay on this machine until you remove them.' },
     ];
     return el('section', { class: 'section method-section', id: 'method', 'aria-labelledby': 'method-title' },
@@ -1016,12 +1288,21 @@
     } catch (e) { /* ignore */ }
   }
 
-  function setSelectedFile(file) {
-    state.home.file = file || null;
+  function currentSheetValue() {
+    const input = document.getElementById('sheet-input');
+    return input ? input.value.trim() : '';
+  }
+
+  function updateRunButton() {
+    const runBtn = document.getElementById('run-btn');
+    if (!runBtn) return;
+    runBtn.disabled = !(state.home.file || state.home.selectedSample);
+  }
+
+  function renderFileReady(file) {
     const dropzone = document.getElementById('dropzone');
     const ready = document.getElementById('file-ready');
-    const runBtn = document.getElementById('run-btn');
-    if (!dropzone || !ready || !runBtn) return;
+    if (!dropzone || !ready) return;
     if (file) {
       dropzone.hidden = true;
       ready.hidden = false;
@@ -1037,16 +1318,309 @@
         clear(iconEl);
         iconEl.append(icon(isExcelFile(file.name) ? 'sheet' : 'file', 20));
       }
-      runBtn.disabled = false;
     } else {
       dropzone.hidden = false;
       ready.hidden = true;
-      runBtn.disabled = true;
     }
+    updateRunButton();
+  }
+
+  function syncSampleSelectionUI() {
+    const selected = state.home.selectedSample;
+    const list = document.getElementById('sample-list');
+    if (list) {
+      for (const card of Array.from(list.querySelectorAll('.sample-card'))) {
+        const isSelected = Boolean(selected && card.getAttribute('data-sample') === selected.key);
+        card.classList.toggle('is-selected', isSelected);
+        card.setAttribute('aria-pressed', isSelected ? 'true' : 'false');
+        const go = card.querySelector('.sample-go');
+        if (go) {
+          clear(go);
+          go.append(icon(isSelected ? 'check' : 'arrowRight', 17));
+        }
+      }
+    }
+    const note = document.getElementById('sample-note');
+    if (note) {
+      clear(note);
+      if (selected) {
+        note.append(icon('check', 15), el('span', { text: 'Sample selected: ' + selected.title + '. Run analysis to generate its report.' }));
+        note.hidden = false;
+      } else {
+        note.hidden = true;
+      }
+    }
+  }
+
+  function clearSelectedSample() {
+    state.home.selectedSample = null;
+    syncSampleSelectionUI();
+    updateRunButton();
+  }
+
+  function cancelPreviewRequest() {
+    if (state.home.previewController) {
+      try { state.home.previewController.abort(); } catch (e) { /* ignore */ }
+      state.home.previewController = null;
+    }
+  }
+
+  function clearSheetList() {
+    const input = document.getElementById('sheet-input');
+    const old = document.getElementById('sheet-list');
+    if (old) old.remove();
+    if (input) input.removeAttribute('list');
+  }
+
+  function updateSheetList(sheets) {
+    clearSheetList();
+    const names = arr(sheets).filter(nonEmpty);
+    const input = document.getElementById('sheet-input');
+    if (!input || names.length < 2) return;
+    const list = el('datalist', { id: 'sheet-list' });
+    for (const name of names) list.append(el('option', { value: name }));
+    input.setAttribute('list', 'sheet-list');
+    if (input.parentElement) input.parentElement.append(list);
+  }
+
+  function resetPreviewState() {
+    cancelPreviewRequest();
+    state.home.previewSeq += 1;
+    state.home.preview = null;
+    state.home.previewStatus = 'idle';
+    state.home.previewError = '';
+    state.home.previewSheet = '';
+    state.home.ml = { enabled: false, target: '', task: 'auto', positiveClass: '' };
+    clearSheetList();
+    renderMlPanel();
+  }
+
+  function requestPreview() {
+    const file = state.home.file;
+    const sample = state.home.selectedSample;
+    const token = state.routeToken;
+    cancelPreviewRequest();
+    const controller = new AbortController();
+    state.home.previewController = controller;
+    const seq = state.home.previewSeq + 1;
+    state.home.previewSeq = seq;
+    state.home.preview = null;
+    state.home.previewError = '';
+    state.home.previewStatus = 'loading';
+    state.home.previewSheet = '';
+    state.home.ml = { enabled: false, target: '', task: 'auto', positiveClass: '' };
+    clearSheetList();
+    if (!file && !sample) {
+      state.home.previewStatus = 'idle';
+      renderMlPanel();
+      return;
+    }
+    renderMlPanel();
+
+    let url;
+    let options;
+    if (file) {
+      const formData = new FormData();
+      formData.append('file', file, file.name);
+      const sheet = currentSheetValue();
+      if (sheet) formData.append('sheet', sheet);
+      state.home.previewSheet = sheet;
+      url = '/api/preview';
+      options = { method: 'POST', body: formData };
+    } else {
+      url = '/api/samples/' + encodeURIComponent(sample.key) + '/preview';
+      options = {};
+    }
+
+    fetchJson(url, options, controller.signal)
+      .then((data) => {
+        if (state.home.previewController === controller) state.home.previewController = null;
+        if (seq !== state.home.previewSeq || token !== state.routeToken) return;
+        if (!data || typeof data !== 'object') throw new Error('The local service returned an incomplete preview.');
+        state.home.previewStatus = 'ok';
+        state.home.preview = obj(data);
+        state.home.ml = Object.assign({ enabled: false }, mlDefaultSelection(mlOptionsShape(data)));
+        if (file) updateSheetList(data.sheets);
+        renderMlPanel();
+      })
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
+        if (seq !== state.home.previewSeq || token !== state.routeToken) return;
+        if (state.home.previewController === controller) state.home.previewController = null;
+        if (err && err.status === 404 && sample) {
+          clearSelectedSample();
+          state.home.previewSeq += 1;
+          state.home.preview = null;
+          state.home.previewStatus = 'idle';
+          state.home.ml = { enabled: false, target: '', task: 'auto', positiveClass: '' };
+          renderMlPanel();
+          showUploadError("That sample isn't available any more. Choose another sample or upload a file.");
+          return;
+        }
+        state.home.previewStatus = 'error';
+        state.home.previewError = err && err.message ? err.message : 'The preview could not be loaded.';
+        renderMlPanel();
+      });
+  }
+
+  function collectHomeMlRequest() {
+    const preview = state.home.preview;
+    if (!preview || state.home.previewStatus !== 'ok' || state.home.ml.enabled !== true) return null;
+    const options = mlOptionsShape(preview);
+    if (!options.ml_ready) return null;
+    const sel = mlNormalizeSelection(options, state.home.ml);
+    const col = mlColumnFor(options, sel.target);
+    if (!col) return null;
+    return {
+      target: sel.target,
+      task: sel.task || 'auto',
+      positiveClass: mlPositiveClassRelevant(col, sel.task) && sel.positiveClass ? sel.positiveClass : null,
+    };
+  }
+
+  function homeMlOverlayNote(mlReq) {
+    const options = mlOptionsShape(state.home.preview);
+    const col = mlColumnFor(options, mlReq.target);
+    const label = col && nonEmpty(col.label) ? col.label : mlReq.target;
+    const task = mlReq.task === 'auto' ? (taskLabel(mlRecommendedTask(col)) || 'Auto') : taskLabel(mlReq.task);
+    return 'Predictive model · target: ' + label + ' · ' + task + ' · comparing candidates can take a few minutes.';
+  }
+
+  function restorePanelFocus(activeId, preferTarget) {
+    const setup = document.getElementById('ml-setup');
+    if (!setup) return;
+    let node = null;
+    if (preferTarget) node = document.getElementById('ml-target');
+    if (!node && activeId) node = document.getElementById(activeId);
+    if (node && setup.contains(node) && !node.disabled && typeof node.focus === 'function') {
+      try { node.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function renderMlPanel(preferTargetFocus) {
+    const setup = document.getElementById('ml-setup');
+    if (!setup) return;
+    const active = document.activeElement;
+    const activeId = active && active.id && setup.contains(active) ? active.id : null;
+    const hasSource = Boolean(state.home.file || state.home.selectedSample);
+    clear(setup);
+    if (!hasSource || state.home.previewStatus === 'idle') {
+      setup.hidden = true;
+      return;
+    }
+    setup.hidden = false;
+
+    const status = state.home.previewStatus;
+    const options = state.home.previewStatus === 'ok' ? mlOptionsShape(state.home.preview) : null;
+
+    const toggle = el('input', { type: 'checkbox', id: 'ml-enabled', class: 'ml-switch-input', 'aria-describedby': 'ml-setup-status' });
+    toggle.checked = Boolean(options && options.ml_ready && state.home.ml.enabled);
+    toggle.disabled = !options || !options.ml_ready;
+    if (status === 'loading') toggle.title = 'Checking whether this table can be modelled…';
+    else if (status === 'error') toggle.title = 'Predictive modelling options could not be prepared.';
+    else if (options && !options.ml_ready) toggle.title = "Predictive modelling isn't available for this table.";
+    toggle.addEventListener('change', () => {
+      if (!state.home.preview || state.home.previewStatus !== 'ok') {
+        toggle.checked = false;
+        return;
+      }
+      const current = mlOptionsShape(state.home.preview);
+      if (!current.ml_ready) {
+        toggle.checked = false;
+        return;
+      }
+      const on = Boolean(toggle.checked);
+      const next = mlNormalizeSelection(current, state.home.ml);
+      state.home.ml = { enabled: on, target: next.target, task: next.task, positiveClass: next.positiveClass };
+      if (on) hideUploadError();
+      renderMlPanel(on);
+    });
+
+    setup.append(el('div', { class: 'ml-setup-top' },
+      el('label', { class: 'ml-switch' },
+        toggle,
+        el('span', { class: 'ml-switch-track', 'aria-hidden': 'true' }, el('span', { class: 'ml-switch-knob' })),
+        el('span', { class: 'ml-switch-text', id: 'ml-setup-label', text: 'Train a predictive model' })
+      ),
+      el('span', { class: 'ml-setup-tag', text: 'Optional' })
+    ));
+
+    const statusHost = el('div', { class: 'ml-setup-status', id: 'ml-setup-status' });
+
+    if (status === 'loading') {
+      statusHost.append(el('p', { class: 'ml-status', role: 'status' },
+        el('span', { class: 'ml-spinner', 'aria-hidden': 'true' }),
+        el('span', { text: 'Reading columns and checking what can be predicted…' })
+      ));
+      setup.append(statusHost);
+      restorePanelFocus(activeId, false);
+      return;
+    }
+
+    if (status === 'error' || !options) {
+      const retry = el('button', { type: 'button', class: 'text-btn', text: 'Try again' });
+      retry.addEventListener('click', requestPreview);
+      statusHost.append(el('div', { class: 'ml-status ml-status-error', role: 'alert' },
+        icon('alert', 15),
+        el('span', { text: (nonEmpty(state.home.previewError) ? state.home.previewError : 'The preview could not be loaded.') + ' You can still run the analysis without a model.' }),
+        retry
+      ));
+      setup.append(statusHost);
+      restorePanelFocus(activeId, false);
+      return;
+    }
+
+    const eligible = mlEligibleColumns(options);
+    setup.append(el('p', { class: 'ml-setup-meta', text: [
+      isTrueNumber(options.rows) ? int(options.rows) + ' rows' : '',
+      int(options.columns.length) + ' ' + plural(options.columns.length, 'column'),
+      eligible.length + ' eligible ' + plural(eligible.length, 'target'),
+    ].filter(Boolean).join(' · ') }));
+    setup.append(statusHost);
+
+    if (!options.ml_ready) {
+      statusHost.append(el('div', { class: 'ml-status ml-status-muted', role: 'status' },
+        icon('info', 15),
+        el('span', { text: "Predictive modelling isn't available for this table." })
+      ));
+      if (options.notes.length) statusHost.append(mlNotesList(options.notes));
+      else statusHost.append(el('p', { class: 'field-help', text: "Lumen couldn't find a suitable target column in this table." }));
+      restorePanelFocus(activeId, false);
+      return;
+    }
+
+    if (!eligible.length) {
+      statusHost.append(el('div', { class: 'ml-status ml-status-muted', role: 'status' },
+        icon('info', 15),
+        el('span', { text: 'No column has enough usable values to model.' })
+      ));
+      if (options.notes.length) statusHost.append(mlNotesList(options.notes));
+      restorePanelFocus(activeId, false);
+      return;
+    }
+
+    const normalized = mlNormalizeSelection(options, state.home.ml);
+    if (state.home.ml.enabled) {
+      setup.append(buildMlChooser('ml', options, normalized, (next) => {
+        const nextSel = mlNormalizeSelection(options, next);
+        state.home.ml = { enabled: true, target: nextSel.target, task: nextSel.task, positiveClass: nextSel.positiveClass };
+        renderMlPanel();
+      }, { showNotes: true }));
+    }
+    restorePanelFocus(activeId, Boolean(preferTargetFocus));
+  }
+
+  function setSelectedFile(file) {
+    if (file) clearSelectedSample();
+    state.home.file = file || null;
+    renderFileReady(state.home.file);
+    resetPreviewState();
+    if (state.home.file && !state.home.selectedSample) requestPreview();
   }
 
   function handleFileChoice(file) {
     hideUploadError();
+    clearSelectedSample();
     const problem = validateFile(file);
     if (problem) {
       setSelectedFile(null);
@@ -1058,10 +1632,14 @@
 
   function initUpload() {
     state.home.file = null;
+    state.home.selectedSample = null;
     const form = document.getElementById('upload-form');
     const dropzone = document.getElementById('dropzone');
     const input = document.getElementById('file-input');
     if (!form || !dropzone || !input) return;
+    renderFileReady(null);
+    syncSampleSelectionUI();
+    resetPreviewState();
 
     const openPicker = () => {
       input.value = '';
@@ -1089,6 +1667,24 @@
         hideUploadError();
         input.value = '';
         dropzone.focus({ preventScroll: true });
+      });
+    }
+
+    const sheetInput = document.getElementById('sheet-input');
+    if (sheetInput) {
+      const refreshSheetPreview = () => {
+        if (state.overlay) return;
+        const file = state.home.file;
+        if (!file || !isExcelFile(file.name)) return;
+        if (state.home.previewSheet === sheetInput.value.trim() && state.home.previewStatus !== 'error') return;
+        requestPreview();
+      };
+      sheetInput.addEventListener('change', refreshSheetPreview);
+      let sheetTimer = null;
+      sheetInput.addEventListener('input', () => {
+        if (sheetTimer) clearTimeout(sheetTimer);
+        sheetTimer = window.setTimeout(refreshSheetPreview, 500);
+        state.home.timers.push(sheetTimer);
       });
     }
 
@@ -1124,25 +1720,59 @@
       if (state.overlay) return;
       hideUploadError();
       const file = state.home.file;
-      if (!file) {
-        showUploadError('Choose a CSV, TSV, or Excel file first.');
+      const sample = state.home.selectedSample;
+      if (!file && !sample) {
+        showUploadError('Choose a CSV, TSV, or Excel file first, or select a sample.');
         return;
       }
-      const problem = validateFile(file);
-      if (problem) {
-        setSelectedFile(null);
-        showUploadError(problem);
+
+      if (file) {
+        const problem = validateFile(file);
+        if (problem) {
+          clearSelectedSample();
+          setSelectedFile(null);
+          showUploadError(problem);
+          return;
+        }
+        const sheet = currentSheetValue();
+        if (state.home.ml.enabled && state.home.previewSheet !== sheet) {
+          showUploadError('The preview is still updating for that sheet. Wait a moment, then run the analysis again.');
+          return;
+        }
+        const mlReq = collectHomeMlRequest();
+        const formData = new FormData();
+        formData.append('file', file, file.name);
+        if (sheet) formData.append('sheet', sheet);
+        if (mlReq) {
+          formData.append('ml_enabled', 'true');
+          formData.append('ml_target', mlReq.target);
+          formData.append('ml_task', mlReq.task);
+          if (mlReq.positiveClass) formData.append('ml_positive_class', mlReq.positiveClass);
+        }
+        await runGeneration({
+          fileName: file.name,
+          note: sheet ? 'Sheet: ' + sheet : '',
+          mode: mlReq ? 'generate-ml' : 'generate',
+          mlNote: mlReq ? homeMlOverlayNote(mlReq) : '',
+          request: () => fetchJson('/api/reports', { method: 'POST', body: formData }),
+        });
         return;
       }
-      const sheetInput = document.getElementById('sheet-input');
-      const sheet = sheetInput ? sheetInput.value.trim() : '';
-      const formData = new FormData();
-      formData.append('file', file, file.name);
-      if (sheet) formData.append('sheet', sheet);
+
+      const mlReq = collectHomeMlRequest();
+      const mlBody = mlReq
+        ? Object.assign({ ml_enabled: true, ml_target: mlReq.target, ml_task: mlReq.task },
+            mlReq.positiveClass ? { ml_positive_class: mlReq.positiveClass } : {})
+        : null;
+      const sampleOptions = mlBody
+        ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(mlBody) }
+        : { method: 'POST' };
       await runGeneration({
-        fileName: file.name,
-        note: sheet ? 'Sheet: ' + sheet : '',
-        request: () => fetchJson('/api/reports', { method: 'POST', body: formData }),
+        fileName: sample.fileName,
+        note: nonEmpty(sample.title) ? 'Sample dataset · ' + sample.title : 'Sample dataset',
+        mode: mlReq ? 'generate-ml' : 'generate',
+        mlNote: mlReq ? homeMlOverlayNote(mlReq) : '',
+        request: () => fetchJson('/api/samples/' + encodeURIComponent(sample.key) + '/reports', sampleOptions),
       });
     });
   }
@@ -1206,7 +1836,7 @@
         : arr(sample.highlights).filter((x) => nonEmpty(x)).join(' · ');
       const btn = el('button', {
         type: 'button', class: 'sample-card', 'data-sample': sample.key,
-        'aria-label': 'Analyse sample: ' + title,
+        'aria-label': 'Select sample: ' + title, 'aria-pressed': 'false',
       },
         el('span', { class: 'sample-icon', 'aria-hidden': 'true' }, icon(typeText === 'xlsx' || typeText === 'xls' ? 'sheet' : 'file', 19)),
         el('span', { class: 'sample-body' },
@@ -1215,25 +1845,28 @@
         ),
         el('span', { class: 'sample-go', 'aria-hidden': 'true' }, icon('arrowRight', 17))
       );
-      btn.addEventListener('click', () => startSample(sample, btn));
+      btn.addEventListener('click', () => chooseSample(sample));
       list.append(btn);
     }
+    syncSampleSelectionUI();
   }
 
-  async function startSample(sample, btn) {
+  function chooseSample(sample) {
     if (state.overlay) return;
-    btn.classList.add('is-busy');
+    if (!sample || !nonEmpty(sample.key)) return;
     hideUploadError();
-    const fileName = nonEmpty(sample.file_name) ? sample.file_name : (str(sample.title, 'Sample') + ' (sample)');
-    try {
-      await runGeneration({
-        fileName,
-        note: nonEmpty(sample.title) ? 'Sample dataset · ' + sample.title : 'Sample dataset',
-        request: () => fetchJson('/api/samples/' + encodeURIComponent(sample.key) + '/reports', { method: 'POST' }),
-      });
-    } finally {
-      btn.classList.remove('is-busy');
-    }
+    const title = nonEmpty(sample.title) ? str(sample.title) : 'Sample';
+    state.home.file = null;
+    state.home.selectedSample = {
+      key: sample.key,
+      title,
+      fileName: nonEmpty(sample.file_name) ? str(sample.file_name) : title + ' (sample)',
+    };
+    renderFileReady(null);
+    syncSampleSelectionUI();
+    resetPreviewState();
+    requestPreview();
+    updateRunButton();
   }
 
   /* ---------- Recent reports ------------------------------------------------- */
@@ -1303,6 +1936,16 @@
       : 'No eligible tests';
     const modelText = recentModelLabel(item);
     const isFallback = str(item.source).toLowerCase() !== 'ollama';
+    let mlChip = null;
+    if (item.has_ml) {
+      const best = nonEmpty(item.ml_best_model) ? str(item.ml_best_model) : 'model';
+      const bits = [
+        taskLabel(item.ml_task),
+        nonEmpty(item.ml_target_label) ? 'target: ' + item.ml_target_label : (nonEmpty(item.ml_target) ? 'target: ' + item.ml_target : ''),
+      ].filter(Boolean).join(' · ');
+      mlChip = el('span', { class: 'ml-mini', title: 'Predictive model' + (bits ? ' · ' + bits : '') },
+        icon('spark', 13), el('span', { text: 'ML · ' + best }));
+    }
 
     const main = el('div', { class: 'report-row-main' },
       el('a', { class: 'report-row-title', href }, title),
@@ -1315,6 +1958,8 @@
         el('span', { class: 'meta-dot', 'aria-hidden': 'true' }),
         el('span', { class: 'tests-mini' + (nSig > 0 ? ' is-yes' : '') },
           el('span', { class: 'mini-dot', 'aria-hidden': 'true' }), testsText),
+        item.has_ml ? el('span', { class: 'meta-dot', 'aria-hidden': 'true' }) : null,
+        mlChip,
         el('span', { class: 'meta-dot', 'aria-hidden': 'true' }),
         el('span', { class: 'meta-model', title: isFallback ? 'This report used the rules-based planner' : 'Planned by the local AI model' },
           icon(isFallback ? 'alert' : 'spark', 13), el('span', { text: modelText }))
@@ -1499,6 +2144,59 @@
     'Composing figures & PDF',
   ];
   const STAGE_START_MS = [0, 2300, 5400, 9800, 15500];
+  const ML_OVERLAY_STAGES = [
+    'Reading your table',
+    'Profiling columns',
+    'Local AI is choosing comparisons',
+    'Running tests & assumption checks',
+    'Comparing predictive models',
+    'Evaluating the winner',
+    'Composing figures & PDF',
+  ];
+  const ML_STAGE_START_MS = [0, 2300, 5400, 9800, 17000, 40000, 76000];
+  const TRAIN_OVERLAY_STAGES = [
+    'Preparing the modelling table',
+    'Choosing candidate models',
+    'Comparing predictive models',
+    'Evaluating the winner',
+    'Writing the model report',
+  ];
+  const TRAIN_STAGE_START_MS = [0, 1800, 5000, 18000, 40000];
+  const OVERLAY_MODES = {
+    generate: {
+      stages: OVERLAY_STAGES,
+      starts: STAGE_START_MS,
+      title: 'Composing your report',
+      eyebrow: 'ANALYSIS IN PROGRESS',
+      slowAt: 20000,
+      slow: 'Taking a little longer than usual — larger tables and local models can need up to a minute. Your data is still being processed locally.',
+      successTitle: 'Your report is ready',
+      successEyebrow: 'COMPLETE',
+      successLive: 'Your report is ready. Opening it now.',
+    },
+    'generate-ml': {
+      stages: ML_OVERLAY_STAGES,
+      starts: ML_STAGE_START_MS,
+      title: 'Composing your report',
+      eyebrow: 'ANALYSIS IN PROGRESS',
+      slowAt: 35000,
+      slow: 'Training and comparing models takes longer than a plain analysis — usually one to three minutes. Your data is still being processed locally. Keep this tab open.',
+      successTitle: 'Your report is ready',
+      successEyebrow: 'COMPLETE',
+      successLive: 'Your report is ready. Opening it now.',
+    },
+    train: {
+      stages: TRAIN_OVERLAY_STAGES,
+      starts: TRAIN_STAGE_START_MS,
+      title: 'Training a predictive model',
+      eyebrow: 'MODEL TRAINING IN PROGRESS',
+      slowAt: 25000,
+      slow: 'Training and comparing candidate models can take one to two minutes. Keep this tab open — your data is still being processed locally.',
+      successTitle: 'Your model is ready',
+      successEyebrow: 'COMPLETE',
+      successLive: 'Your model is ready. Updating the report now.',
+    },
+  };
 
   function formatElapsed(ms) {
     const total = Math.max(0, Math.floor(ms / 1000));
@@ -1510,10 +2208,11 @@
     const root = document.getElementById('overlay-root');
     if (!root) return;
     clear(root);
+    const mode = OVERLAY_MODES[opts.mode] || OVERLAY_MODES.generate;
 
     const stageEls = [];
     const stagesList = el('ol', { class: 'overlay-stages', 'aria-label': 'Analysis progress' });
-    OVERLAY_STAGES.forEach((label) => {
+    mode.stages.forEach((label) => {
       const li = el('li', { class: 'stage' },
         el('span', { class: 'stage-marker', 'aria-hidden': 'true' }, el('span', { class: 'stage-dot' }), icon('check', 12)),
         el('span', { class: 'stage-label', text: label })
@@ -1524,7 +2223,7 @@
 
     const timerEl = el('span', { class: 'overlay-timer-value', text: '00:00' });
     const liveEl = el('p', { class: 'visually-hidden', role: 'status', 'aria-live': 'polite' });
-    const slowEl = el('p', { class: 'overlay-slow', hidden: true, text: 'Taking a little longer than usual — larger tables and local models can need up to a minute. Your data is still being processed locally.' });
+    const slowEl = el('p', { class: 'overlay-slow', hidden: true, text: mode.slow });
     const fileLine = el('p', { class: 'overlay-file', id: 'overlay-desc' },
       icon('file', 16),
       el('span', {},
@@ -1541,9 +2240,10 @@
           timerEl
         )
       ),
-      el('p', { class: 'eyebrow no-rule overlay-eyebrow', text: 'ANALYSIS IN PROGRESS' }),
-      el('h2', { class: 'overlay-title', id: 'overlay-title', text: 'Composing your report' }),
+      el('p', { class: 'eyebrow no-rule overlay-eyebrow', text: mode.eyebrow }),
+      el('h2', { class: 'overlay-title', id: 'overlay-title', text: mode.title }),
       fileLine,
+      opts.mlNote ? el('p', { class: 'overlay-ml' }, icon('chart', 15), el('span', { text: opts.mlNote })) : null,
       stagesList,
       slowEl,
       el('p', { class: 'overlay-foot' }, icon('lock', 15), el('span', { text: 'Processed locally · nothing leaves this machine. Keep this tab open while Lumen works.' })),
@@ -1560,6 +2260,10 @@
 
     const overlay = {
       dialog, card, timerEl, slowEl, liveEl, stageEls,
+      mode,
+      stages: mode.stages,
+      stageStarts: mode.starts,
+      slowAt: mode.slowAt,
       startedAt: performance.now(),
       activeIndex: -1,
       timerId: null,
@@ -1574,11 +2278,11 @@
       if (state.overlay !== overlay) return;
       const elapsed = performance.now() - overlay.startedAt;
       timerEl.textContent = formatElapsed(elapsed);
-      if (elapsed >= 20000) slowEl.hidden = false;
+      if (elapsed >= overlay.slowAt) slowEl.hidden = false;
       if (!overlay.complete) {
         let index = 0;
-        for (let i = 0; i < STAGE_START_MS.length; i += 1) {
-          if (elapsed >= STAGE_START_MS[i]) index = i;
+        for (let i = 0; i < overlay.stageStarts.length; i += 1) {
+          if (elapsed >= overlay.stageStarts[i]) index = i;
         }
         if (index !== overlay.activeIndex) setOverlayStage(index);
       }
@@ -1594,7 +2298,7 @@
       li.classList.toggle('is-active', i === bounded);
       li.classList.remove('is-done');
     });
-    overlay.liveEl.textContent = 'Step ' + (bounded + 1) + ' of ' + overlay.stageEls.length + ': ' + OVERLAY_STAGES[bounded];
+    overlay.liveEl.textContent = 'Step ' + (bounded + 1) + ' of ' + overlay.stageEls.length + ': ' + overlay.stages[bounded];
   }
 
   function finishOverlaySuccess() {
@@ -1613,10 +2317,10 @@
       li.classList.add('is-done');
     }
     const title = overlay.card.querySelector('.overlay-title');
-    if (title) title.textContent = 'Your report is ready';
+    if (title) title.textContent = overlay.mode.successTitle;
     const eyebrow = overlay.card.querySelector('.overlay-eyebrow');
-    if (eyebrow) eyebrow.textContent = 'COMPLETE';
-    overlay.liveEl.textContent = 'Your report is ready. Opening it now.';
+    if (eyebrow) eyebrow.textContent = overlay.mode.successEyebrow;
+    overlay.liveEl.textContent = overlay.mode.successLive;
     return new Promise((resolve) => setTimeout(resolve, motionOK() ? 700 : 200));
   }
 
@@ -1633,7 +2337,7 @@
   async function runGeneration(opts) {
     if (state.overlay) return;
     hideUploadError();
-    openOverlay({ fileName: opts.fileName, note: opts.note });
+    openOverlay({ fileName: opts.fileName, note: opts.note, mode: opts.mode, mlNote: opts.mlNote });
     try {
       let report;
       try {
@@ -2170,15 +2874,18 @@
     return grid;
   }
 
-  function buildFigures(report, charts) {
-    const grid = el('div', { class: 'figures-grid' + (charts.length === 1 ? ' is-single' : '') });
+  function buildFigureGrid(charts, opts = {}) {
+    const idPrefix = opts.idPrefix || 'figure-';
+    const labelPrefix = opts.labelPrefix || 'Figure';
+    const a11yPrefix = opts.a11yPrefix || 'figure';
+    const grid = el('div', { class: (opts.gridClass || 'figures-grid') + (charts.length === 1 ? ' is-single' : '') });
     charts.forEach((chart, i) => {
       const num = pad2(i + 1);
-      const title = nonEmpty(chart.title) ? chart.title : 'Figure ' + num;
+      const title = nonEmpty(chart.title) ? chart.title : labelPrefix + ' ' + num;
       const subtitle = nonEmpty(chart.subtitle) ? chart.subtitle : '';
       const url = safeLocalUrl(chart.url);
       const img = el('img', { src: url, alt: title + (subtitle ? '. ' + subtitle : ''), loading: 'lazy', decoding: 'async', draggable: 'false' });
-      const openBtn = el('button', { type: 'button', class: 'chart-open', 'aria-label': 'Open figure ' + num + ' at full size: ' + title },
+      const openBtn = el('button', { type: 'button', class: 'chart-open', 'aria-label': 'Open ' + a11yPrefix + ' ' + num + ' at full size: ' + title },
         img, el('span', { class: 'chart-zoom', 'aria-hidden': 'true' }, icon('zoom', 16)));
       img.addEventListener('error', () => {
         clear(openBtn);
@@ -2187,12 +2894,12 @@
         openBtn.removeAttribute('aria-label');
         openBtn.append(el('span', { class: 'chart-fallback', text: "This figure couldn't be loaded. The report text and tables are unaffected." }));
       });
-      openBtn.addEventListener('click', () => openLightbox(charts, i));
+      openBtn.addEventListener('click', () => openLightbox(charts, i, { labelPrefix, a11yPrefix }));
 
-      grid.append(el('article', { class: 'chart-card', id: 'figure-' + num },
+      grid.append(el('article', { class: 'chart-card', id: idPrefix + num },
         el('div', { class: 'chart-head' },
           el('div', {},
-            el('span', { class: 'fig-no', text: 'Figure ' + num }),
+            el('span', { class: 'fig-no', text: labelPrefix + ' ' + num }),
             el('h3', { class: 'chart-title', text: title }),
             subtitle ? el('p', { class: 'chart-sub', text: subtitle }) : null
           )
@@ -2206,7 +2913,11 @@
     return grid;
   }
 
-  function openLightbox(charts, index) {
+  function buildFigures(report, charts) {
+    return buildFigureGrid(charts, { idPrefix: 'figure-', labelPrefix: 'Figure', a11yPrefix: 'figure' });
+  }
+
+  function openLightbox(charts, index, opts = {}) {
     const root = document.getElementById('dialog-root');
     if (!root) return;
     const current = Math.max(0, Math.min(charts.length - 1, index));
@@ -2215,7 +2926,9 @@
     if (!url) return;
     closeDialogs();
     const num = pad2(current + 1);
-    const title = nonEmpty(chart.title) ? chart.title : 'Figure ' + num;
+    const labelPrefix = opts.labelPrefix || 'Figure';
+    const a11yPrefix = opts.a11yPrefix || 'figure';
+    const title = nonEmpty(chart.title) ? chart.title : labelPrefix + ' ' + num;
     const subtitle = nonEmpty(chart.subtitle) ? chart.subtitle : '';
     const img = el('img', { src: url, alt: title + (subtitle ? '. ' + subtitle : ''), decoding: 'async' });
     const figure = el('figure', { class: 'lightbox-figure' }, img);
@@ -2228,11 +2941,11 @@
       el('div', { class: 'lightbox-inner' },
         el('div', { class: 'lightbox-head' },
           el('div', {},
-            el('span', { class: 'fig-no', text: 'Figure ' + num }),
+            el('span', { class: 'fig-no', text: labelPrefix + ' ' + num }),
             el('h2', { class: 'lightbox-title', id: 'lightbox-title', text: title }),
             subtitle ? el('p', { class: 'chart-sub', text: subtitle }) : null
           ),
-          el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close figure', 'data-lightbox-close': '' }, icon('close', 18))
+          el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Close ' + a11yPrefix, 'data-lightbox-close': '' }, icon('close', 18))
         ),
         figure,
         el('div', { class: 'lightbox-caption' },
@@ -2621,6 +3334,712 @@
     return wrap;
   }
 
+  /* ---------- Predictive modelling: report section ---------------------------- */
+  function mlChip(text, iconName, cls = '') {
+    return el('span', { class: 'meta-chip ml-chip' + (cls ? ' ' + cls : '') }, icon(iconName, 14), el('span', { text }));
+  }
+
+  function mlIsTrained(ml) {
+    const m = obj(ml);
+    if (m.enabled === false) return false;
+    const best = obj(m.best_model);
+    return Boolean(nonEmpty(best.name) || nonEmpty(best.id) || arr(m.leaderboard).length || arr(m.metrics_cards).length);
+  }
+
+  function mlBestIdentity(ml) {
+    const b = obj(ml.best_model);
+    const top = arr(ml.leaderboard).find((x) => x && typeof x === 'object') || {};
+    const id = nonEmpty(b.id) ? str(b.id) : str(top.id);
+    let name = nonEmpty(b.name) ? str(b.name) : (nonEmpty(top.name) ? str(top.name) : '');
+    if (!name && id) name = id.replace(/_/g, ' ');
+    return { id, name: name || 'Selected model', family: nonEmpty(b.family) ? str(b.family) : str(top.family) };
+  }
+
+  function mlDetailSummary(iconName, title, sub) {
+    return el('summary', {},
+      el('span', { class: 'pd-icon', 'aria-hidden': 'true' }, icon(iconName, 17)),
+      el('span', { class: 'pd-label' },
+        el('span', { class: 'pd-title', text: title }),
+        sub ? el('span', { class: 'pd-sub', text: sub }) : null
+      ),
+      icon('chevronDown', 18, 'pd-chevron')
+    );
+  }
+
+  function mlFallbackCards(task, metrics) {
+    const m = obj(metrics);
+    if (task === 'regression') {
+      return [
+        { label: 'R²', value: m.r2, format: 'decimal3', hint: 'Held-out test set' },
+        { label: 'RMSE', value: m.rmse, format: 'number', hint: 'Root mean squared error' },
+        { label: 'MAE', value: m.mae, format: 'number', hint: 'Mean absolute error' },
+        { label: 'MAPE', value: m.mape, format: 'percent_plain', hint: 'Mean absolute percentage error' },
+      ];
+    }
+    const positive = nonEmpty(m.positive_class) ? str(m.positive_class) : '';
+    const hint = positive ? 'Positive class: ' + positive : 'Macro average across classes';
+    return [
+      { label: 'Accuracy', value: m.accuracy, format: 'percent', hint: 'Held-out test set' },
+      { label: 'ROC AUC', value: m.roc_auc, format: 'decimal3', hint },
+      { label: 'F1 score', value: m.f1, format: 'decimal3', hint },
+      { label: 'Balanced accuracy', value: m.balanced_accuracy, format: 'percent', hint: 'Mean recall across classes' },
+    ];
+  }
+
+  function mlMetricCards(ml, task) {
+    const metrics = obj(ml.metrics);
+    let cards = arr(ml.metrics_cards).filter((c) => c && typeof c === 'object');
+    if (cards.length < 4) {
+      const seen = new Set(cards.map((c) => str(c.label).toLowerCase()));
+      for (const c of mlFallbackCards(task, metrics)) {
+        if (cards.length >= 4) break;
+        if (!seen.has(c.label.toLowerCase())) {
+          cards.push(c);
+          seen.add(c.label.toLowerCase());
+        }
+      }
+    }
+    return cards.slice(0, 4).map((card) => el('div', { class: 'ml-metric' },
+      el('span', { class: 'ml-metric-label', text: nonEmpty(card.label) ? str(card.label) : 'Metric' }),
+      el('span', { class: 'ml-metric-value', text: formatMetricValue(card.value, card.format) }),
+      nonEmpty(card.hint) ? el('span', { class: 'ml-metric-hint', text: card.hint }) : null
+    ));
+  }
+
+  function mlCollectNotes(ml) {
+    const planner = obj(ml.planner);
+    const out = [];
+    const seen = new Set();
+    const add = (value) => {
+      if (!nonEmpty(value)) return;
+      const text = str(value).trim();
+      if (seen.has(text)) return;
+      seen.add(text);
+      out.push(text);
+    };
+    arr(ml.validation_notes).forEach(add);
+    arr(ml.warnings).forEach(add);
+    if (nonEmpty(planner.error)) add('Planner note: ' + str(planner.error));
+    return out;
+  }
+
+  function mlChoicePanel(ml, task, isRegression) {
+    const ds = obj(ml.dataset);
+    const selMetric = obj(ml.selection_metric);
+    const planner = obj(ml.planner);
+    const lb = arr(ml.leaderboard).filter((x) => x && typeof x === 'object');
+    const families = new Set(lb.map((x) => str(x.family)).filter(nonEmpty));
+    const facts = [];
+    const pushFact = (label, value) => facts.push([label, value]);
+    if (isTrueNumber(ds.rows_used)) {
+      pushFact('Rows used', int(ds.rows_used)
+        + (isTrueNumber(ds.rows_total) && Number(ds.rows_total) !== Number(ds.rows_used) ? ' of ' + int(ds.rows_total) : ''));
+    }
+    pushFact('Training rows', int(ds.n_train));
+    pushFact('Test rows', int(ds.n_test));
+    pushFact('Test size', isTrueNumber(ds.test_size) ? num(Number(ds.test_size) * 100, 1) + '%' : '—');
+    pushFact('CV folds', int(ds.cv_folds));
+    pushFact('Models compared', lb.length
+      ? int(lb.length) + (families.size ? ' · ' + families.size + ' ' + plural(families.size, 'family', 'families') : '')
+      : '—');
+    pushFact('Rows dropped for missing target', int(ds.rows_dropped_missing_target));
+    if (ds.sampled === true || ds.sampled) pushFact('Sampled rows', int(ds.rows_used) + ' of ' + int(ds.rows_total));
+    if (isTrueNumber(ml.training_seconds)) pushFact('Training time', fmtLatency(Number(ml.training_seconds) * 1000));
+
+    const factsNode = el('div', { class: 'ml-facts' }, facts.map(([label, value]) => el('div', { class: 'ml-fact' },
+      el('span', { class: 'ml-fact-k', text: label }),
+      el('span', { class: 'ml-fact-v', text: value })
+    )));
+
+    const defs = el('dl', { class: 'ml-defs' });
+    const addDef = (term, value) => {
+      if (!nonEmpty(value)) return;
+      defs.append(el('div', { class: 'ml-def' }, el('dt', { text: term }), el('dd', { text: value })));
+    };
+
+    const metricLabel = nonEmpty(selMetric.label) ? str(selMetric.label) : (isRegression ? 'Cross-validated R²' : 'Cross-validated ROC AUC');
+    let metricText = metricLabel;
+    if (selMetric.direction === 'higher') metricText += ' · higher is better';
+    else if (selMetric.direction === 'lower') metricText += ' · lower is better';
+    else if (nonEmpty(selMetric.direction)) metricText += ' · ' + str(selMetric.direction);
+    addDef('Selection metric', metricText);
+    addDef('Task', (nonEmpty(ml.task_label) ? str(ml.task_label) : (isRegression ? 'Regression' : 'Classification')) + ' · ' + taskSourceLabel(ml.task_source));
+    if (nonEmpty(ml.task_reason)) addDef('Why this task', str(ml.task_reason));
+    addDef('Model shortlist', modelsSourceLabel(ml.models_source));
+    if (task === 'classification') {
+      const classCounts = arr(ds.class_counts)
+        .filter((c) => c && typeof c === 'object')
+        .map((c) => str(c.label, '—') + ': ' + int(c.count));
+      if (classCounts.length) addDef('Class counts', classCounts.join(' · '));
+    }
+    const latency = fmtLatency(planner.latency_ms);
+    let plannerText = '';
+    if (planner.used_llm) {
+      plannerText = (nonEmpty(planner.name) ? str(planner.name) : 'Local model') + ' · '
+        + plannerSourceLabel(planner.source) + (latency ? ' · ' + latency : '');
+    } else if (nonEmpty(planner.source) || nonEmpty(planner.name)) {
+      plannerText = plannerSourceLabel(planner.source) + (latency ? ' · ' + latency : '') + ' · no language model used';
+    }
+    addDef('Planner', plannerText);
+
+    const notes = mlCollectNotes(ml);
+    return el('section', { class: 'ml-panel ml-choice', 'aria-labelledby': 'ml-choice-title' },
+      el('div', { class: 'ml-panel-head' },
+        el('p', { class: 'mini-label', text: 'MODEL SELECTION' }),
+        el('h3', { class: 'ml-panel-title', id: 'ml-choice-title', text: 'How this model was chosen' })
+      ),
+      factsNode,
+      defs.children.length ? defs : null,
+      notes.length ? el('div', { class: 'ml-notes-wrap' },
+        el('p', { class: 'mini-label', text: 'NOTES & VALIDATION' }),
+        mlNotesList(notes)
+      ) : null
+    );
+  }
+
+  function mlLeaderboardPanel(ml, task) {
+    const lb = arr(ml.leaderboard).filter((x) => x && typeof x === 'object');
+    if (!lb.length) return null;
+    const bestId = str(obj(ml.best_model).id);
+    const metric = obj(ml.selection_metric);
+    const metricLabel = nonEmpty(metric.label) ? str(metric.label) : (task === 'regression' ? 'Cross-validated R²' : 'Cross-validated ROC AUC');
+    const columns = task === 'regression'
+      ? [{ label: 'Test R²', key: 'r2' }, { label: 'Test RMSE', key: 'rmse' }, { label: 'Test MAE', key: 'mae' }]
+      : [{ label: 'Test accuracy', key: 'accuracy' }, { label: 'Test ROC AUC', key: 'roc_auc' }, { label: 'Test F1', key: 'f1' }];
+    const table = el('table', { class: 'mini-table ml-board-table' },
+      el('caption', { class: 'visually-hidden', text: 'Model leaderboard, ranked by cross-validated score' }),
+      el('thead', {}, el('tr', {},
+        el('th', { scope: 'col', text: 'Rank' }),
+        el('th', { scope: 'col', text: 'Model' }),
+        el('th', { scope: 'col', text: 'Family' }),
+        el('th', { scope: 'col', class: 'num', text: 'CV score (± SD)' }),
+        columns.map((c) => el('th', { scope: 'col', class: 'num', text: c.label }))
+      )),
+      el('tbody', {}, lb.map((row, i) => {
+        const isBest = nonEmpty(bestId) && str(row.id) === bestId;
+        const tm = obj(row.test_metrics);
+        const name = nonEmpty(row.name) ? str(row.name) : (nonEmpty(row.id) ? str(row.id).replace(/_/g, ' ') : 'Model');
+        const rank = isTrueNumber(row.rank) ? int(row.rank) : String(i + 1);
+        return el('tr', { class: isBest ? 'is-best' : null, 'data-model-id': str(row.id) },
+          el('td', { class: 'ml-rank', text: rank }),
+          el('td', {},
+            el('span', { class: 'ml-model-name', text: name }),
+            isBest ? el('span', { class: 'ml-best-tag', text: 'Selected' }) : null
+          ),
+          el('td', { text: nonEmpty(row.family) ? str(row.family) : '—' }),
+          el('td', { class: 'num' },
+            el('span', { text: fixedNum(row.cv_mean, 3) }),
+            isTrueNumber(row.cv_mean) && isTrueNumber(row.cv_std) ? el('span', { class: 'ml-cv-sd', text: ' ± ' + fixedNum(row.cv_std, 3) }) : null
+          ),
+          columns.map((c) => el('td', { class: 'num', text: fixedNum(tm[c.key], 3) }))
+        );
+      }))
+    );
+    return el('section', { class: 'ml-panel ml-board', 'aria-labelledby': 'ml-board-title' },
+      el('div', { class: 'ml-panel-head' },
+        el('p', { class: 'mini-label', text: 'LEADERBOARD' }),
+        el('h3', { class: 'ml-panel-title', id: 'ml-board-title', text: 'Leaderboard' }),
+        el('p', { class: 'ml-panel-sub', text: lb.length + ' ' + plural(lb.length, task === 'regression' ? 'regressor' : 'classifier') + ' evaluated on the same train/test split.' })
+      ),
+      el('div', { class: 'table-scroll', tabindex: '0', role: 'region', 'aria-label': 'Model leaderboard ranked by ' + metricLabel }, table),
+      el('p', { class: 'ml-board-note' }, icon('info', 14),
+        el('span', { text: 'Ranked by highest cross-validation mean (' + metricLabel + '). The winner is chosen on cross-validation only; held-out test columns are shown as an independent check and did not influence selection.' })
+      )
+    );
+  }
+
+  function mlPerClassDetails(ml, task) {
+    if (task !== 'classification') return null;
+    const metrics = obj(ml.metrics);
+    const perClass = arr(metrics.per_class).filter((x) => x && typeof x === 'object');
+    const cm = obj(metrics.confusion_matrix);
+    const labels = arr(cm.labels).filter((x) => x !== null && x !== undefined).map(str);
+    const matrix = arr(cm.matrix).filter(Array.isArray);
+    if (!perClass.length && !(labels.length && matrix.length)) return null;
+    const body = el('div', { class: 'ml-details-body' });
+    if (perClass.length) {
+      const table = el('table', { class: 'mini-table ml-perclass-table' },
+        el('caption', { class: 'visually-hidden', text: 'Per-class metrics on the held-out test set' }),
+        el('thead', {}, el('tr', {},
+          el('th', { scope: 'col', text: 'Class' }),
+          el('th', { scope: 'col', class: 'num', text: 'Precision' }),
+          el('th', { scope: 'col', class: 'num', text: 'Recall' }),
+          el('th', { scope: 'col', class: 'num', text: 'F1' }),
+          el('th', { scope: 'col', class: 'num', text: 'Support' }),
+          el('th', { scope: 'col', class: 'num', text: 'ROC AUC' })
+        )),
+        el('tbody', {}, perClass.map((r) => el('tr', {},
+          el('td', { text: str(r.label, '—') }),
+          el('td', { class: 'num', text: fixedNum(r.precision, 3) }),
+          el('td', { class: 'num', text: fixedNum(r.recall, 3) }),
+          el('td', { class: 'num', text: fixedNum(r.f1, 3) }),
+          el('td', { class: 'num', text: int(r.support) }),
+          el('td', { class: 'num', text: fixedNum(r.roc_auc, 3) })
+        )))
+      );
+      body.append(el('div', { class: 'ml-detail-block' },
+        el('p', { class: 'mini-label', text: 'PER-CLASS METRICS · HELD-OUT TEST SET' }),
+        el('div', { class: 'table-scroll', tabindex: '0', role: 'region', 'aria-label': 'Per-class test metrics table' }, table)
+      ));
+    }
+    if (labels.length && matrix.length) {
+      const cmTable = el('table', { class: 'mini-table ml-confusion-table' },
+        el('caption', { class: 'visually-hidden', text: 'Confusion matrix on the held-out test set' }),
+        el('thead', {}, el('tr', {},
+          el('th', { scope: 'col', text: 'Actual ↓ / predicted →' }),
+          labels.map((l) => el('th', { scope: 'col', class: 'num', text: l }))
+        )),
+        el('tbody', {}, matrix.map((row, ri) => el('tr', {},
+          el('td', { class: 'ml-cm-label', text: labels[ri] !== undefined ? labels[ri] : 'Class ' + (ri + 1) }),
+          arr(row).map((v) => el('td', { class: 'num', text: int(v) }))
+        )))
+      );
+      body.append(el('div', { class: 'ml-detail-block' },
+        el('p', { class: 'mini-label', text: 'CONFUSION MATRIX · HELD-OUT TEST SET' }),
+        el('div', { class: 'table-scroll', tabindex: '0', role: 'region', 'aria-label': 'Confusion matrix table' }, cmTable)
+      ));
+    }
+    return el('details', { class: 'ml-details', id: 'ml-per-class' },
+      mlDetailSummary('flask', 'Per-class results', 'Precision, recall, F1, support, ROC AUC and the confusion matrix'),
+      body
+    );
+  }
+
+  function mlFeaturesDetails(ml) {
+    const included = arr(ml.features).filter((x) => x && typeof x === 'object');
+    const excluded = arr(ml.excluded_features).filter((x) => x && typeof x === 'object');
+    if (!included.length && !excluded.length) return null;
+    const cols = el('div', { class: 'ml-feature-cols' });
+    if (included.length) {
+      cols.append(el('div', { class: 'ml-feature-col' },
+        el('p', { class: 'mini-label', text: 'INCLUDED FEATURES · ' + int(included.length) }),
+        el('ul', { class: 'ml-feature-list' }, included.map((f) => {
+          const label = nonEmpty(f.label) ? str(f.label) : str(f.name, 'Feature');
+          return el('li', { class: 'ml-feature-item' },
+            el('div', { class: 'ml-feature-head' },
+              el('span', { class: 'ml-feature-name', text: label }),
+              nonEmpty(f.name) && f.name !== label && str(f.name).toLowerCase() !== label.toLowerCase() ? el('span', { class: 'ml-feature-raw', text: str(f.name) }) : null,
+              el('span', { class: 'ml-kind', text: mlKindLabel(f.kind) })
+            )
+          );
+        }))
+      ));
+    }
+    if (excluded.length) {
+      cols.append(el('div', { class: 'ml-feature-col' },
+        el('p', { class: 'mini-label', text: 'EXCLUDED · ' + int(excluded.length) }),
+        el('ul', { class: 'ml-feature-list ml-feature-excluded' }, excluded.map((f) => {
+          const label = nonEmpty(f.label) ? str(f.label) : str(f.name, 'Feature');
+          return el('li', { class: 'ml-feature-item' },
+            el('div', { class: 'ml-feature-head' },
+              el('span', { class: 'ml-feature-name', text: label }),
+              nonEmpty(f.name) && f.name !== label && str(f.name).toLowerCase() !== label.toLowerCase() ? el('span', { class: 'ml-feature-raw', text: str(f.name) }) : null
+            ),
+            el('p', { class: 'ml-feature-reason', text: nonEmpty(f.reason) ? str(f.reason) : 'Not used as a feature.' })
+          );
+        }))
+      ));
+    }
+    return el('details', { class: 'ml-details', id: 'ml-features' },
+      mlDetailSummary('chart', 'Features & exclusions', int(included.length) + ' included · ' + int(excluded.length) + ' excluded, with reasons'),
+      el('div', { class: 'ml-details-body' }, cols)
+    );
+  }
+
+  function mlCaveatsDetails(ml) {
+    const narrative = obj(ml.narrative);
+    const caveats = arr(narrative.caveats).filter(nonEmpty);
+    const nextSteps = arr(narrative.next_steps).filter(nonEmpty);
+    if (!caveats.length && !nextSteps.length) return null;
+    const grid = el('div', { class: 'method-grid' });
+    if (caveats.length) {
+      grid.append(el('div', { class: 'method-card' },
+        el('p', { class: 'mini-label', text: 'LIMITATIONS' }),
+        el('ul', { class: 'caveat-list' }, caveats.map((c) => el('li', { text: c })))
+      ));
+    }
+    if (nextSteps.length) {
+      grid.append(el('div', { class: 'method-card' },
+        el('p', { class: 'mini-label', text: 'NEXT STEPS' }),
+        el('ol', { class: 'next-list' }, nextSteps.map((s) => el('li', { text: s })))
+      ));
+    }
+    return el('details', { class: 'ml-details', id: 'ml-limitations' },
+      mlDetailSummary('info', 'Limitations & next steps', 'What this model can and cannot tell you'),
+      el('div', { class: 'ml-details-body' }, grid)
+    );
+  }
+
+  function buildMlResults(report, ml) {
+    const isRegression = str(ml.task).toLowerCase() === 'regression';
+    const task = isRegression ? 'regression' : 'classification';
+    const isClassification = !isRegression;
+    const ds = obj(ml.dataset);
+    const metrics = obj(ml.metrics);
+    const best = mlBestIdentity(ml);
+    const targetText = nonEmpty(ml.target_label) ? str(ml.target_label) : str(ml.target, 'the target');
+    const positive = isClassification
+      ? (nonEmpty(ml.positive_class) ? str(ml.positive_class) : (nonEmpty(metrics.positive_class) ? str(metrics.positive_class) : ''))
+      : '';
+    const wrap = el('div', { class: 'ml ml-results' });
+
+    const chips = el('div', { class: 'ml-chips' });
+    chips.append(mlChip('Best model · ' + best.name + (best.family ? ' · ' + best.family : ''), 'spark', 'is-teal'));
+    chips.append(mlChip('Task · ' + (taskLabel(ml.task) || (isRegression ? 'Regression' : 'Classification')), 'flask'));
+    chips.append(mlChip('Target · ' + targetText, 'chart'));
+    if (positive) chips.append(mlChip('Positive class · ' + positive, 'check'));
+    chips.append(mlChip('Task source · ' + taskSourceLabel(ml.task_source), 'book'));
+    chips.append(mlChip('Shortlist · ' + modelsSourceLabel(ml.models_source), 'spark'));
+    const planner = obj(ml.planner);
+    const latency = fmtLatency(planner.latency_ms);
+    if (planner.used_llm && (nonEmpty(planner.name) || latency || nonEmpty(planner.source))) {
+      chips.append(mlChip('Planner · ' + (nonEmpty(planner.name) ? str(planner.name) : plannerSourceLabel(planner.source)) + (latency ? ' · ' + latency : ''), 'clock'));
+    }
+
+    const narrative = obj(ml.narrative);
+    const headline = nonEmpty(narrative.headline) ? str(narrative.headline) : 'Predicting ' + targetText + ' with ' + best.name;
+    let summary = nonEmpty(narrative.summary) ? str(narrative.summary) : '';
+    if (!summary) {
+      const nModels = arr(ml.leaderboard).length;
+      const sel = obj(ml.selection_metric);
+      const noun = isRegression ? 'regressor' : 'classifier';
+      summary = (nModels ? 'Lumen compared ' + int(nModels) + ' ' + plural(nModels, noun) + ' on ' + int(ds.rows_used) + ' records and selected ' : 'Lumen selected ')
+        + best.name + (nonEmpty(sel.label) ? ' by ' + str(sel.label).charAt(0).toLowerCase() + str(sel.label).slice(1) : ' by cross-validation')
+        + '. The metrics above describe its performance on the held-out test set.';
+    }
+
+    const actions = el('div', { class: 'ml-actions' });
+    const pdfUrl = safeLocalUrl(ml.model_report_url);
+    if (ml.model_report_available && pdfUrl) {
+      actions.append(el('a', { class: 'btn btn-ink', href: pdfUrl, download: '', title: 'Download the model report PDF' },
+        icon('download', 18), 'Download model report PDF'));
+    } else {
+      actions.append(el('span', { class: 'btn btn-outline is-disabled', role: 'link', 'aria-disabled': 'true', title: "The model report PDF isn't available for this report." },
+        icon('download', 18), 'Download model report PDF'));
+    }
+    const modelFile = obj(ml.model_file);
+    const modelUrl = safeLocalUrl(modelFile.url);
+    if (modelUrl) {
+      actions.append(el('a', {
+        class: 'btn btn-outline', href: modelUrl,
+        download: nonEmpty(modelFile.name) ? str(modelFile.name) : 'model.joblib',
+        title: 'Download the fitted model' + (nonEmpty(modelFile.format) ? ' · ' + str(modelFile.format) : ''),
+      }, icon('download', 18), 'Download model (.joblib)'));
+    } else {
+      actions.append(el('span', { class: 'btn btn-outline is-disabled', role: 'link', 'aria-disabled': 'true', title: "A downloadable model file isn't available for this report." },
+        icon('download', 18), 'Download model (.joblib)'));
+    }
+    const fileBits = [];
+    if (nonEmpty(modelFile.name)) fileBits.push(str(modelFile.name));
+    if (isTrueNumber(modelFile.size_bytes)) fileBits.push(fmtBytes(modelFile.size_bytes));
+    if (nonEmpty(modelFile.format)) fileBits.push(str(modelFile.format));
+    const pickleWarning = nonEmpty(obj(ml.how_to_use).warning)
+      ? str(obj(ml.how_to_use).warning)
+      : 'Only load the .joblib file from a source you trust — pickle-based model files can run code.';
+
+    wrap.append(el('div', { class: 'ml-hero' },
+      el('div', { class: 'ml-hero-copy' },
+        chips,
+        el('h3', { class: 'ml-headline', text: headline }),
+        el('p', { class: 'ml-summary', text: summary })
+      ),
+      el('div', { class: 'ml-actions-wrap' },
+        actions,
+        fileBits.length ? el('p', { class: 'ml-download-meta' }, icon('file', 14), el('span', { text: fileBits.join(' · ') })) : null,
+        el('p', { class: 'ml-pickle-note' }, icon('lock', 14), el('span', { text: pickleWarning }))
+      )
+    ));
+
+    wrap.append(el('div', { class: 'ml-metrics' }, mlMetricCards(ml, task)));
+
+    if (isClassification) {
+      const scope = str(metrics.metric_scope).toLowerCase();
+      const nClasses = arr(metrics.per_class).length || arr(ds.class_counts).length;
+      let scopeText = '';
+      if (positive) {
+        scopeText = 'Positive class: “' + positive + '”. Precision, recall, F1 and ROC AUC on this page describe that class.';
+      } else if (scope.includes('macro')) {
+        scopeText = 'No positive class was selected, so precision, recall, F1 and ROC AUC are macro averages across ' + (nClasses ? 'the ' + int(nClasses) + ' classes' : 'the classes') + '.';
+      } else if (nonEmpty(scope)) {
+        scopeText = 'No positive class was selected. Metric scope: ' + str(metrics.metric_scope) + '.';
+      } else {
+        scopeText = 'No positive class was selected, so metrics are averaged across classes.';
+      }
+      wrap.append(el('p', { class: 'ml-scope' }, icon('info', 14), el('span', { text: scopeText })));
+    }
+
+    wrap.append(mlChoicePanel(ml, task, isRegression));
+    const board = mlLeaderboardPanel(ml, task);
+    if (board) wrap.append(board);
+
+    const mlCharts = arr(ml.charts).filter((c) => c && typeof c === 'object' && safeLocalUrl(c.url));
+    if (mlCharts.length) {
+      wrap.append(el('section', { class: 'ml-charts-block', 'aria-labelledby': 'ml-charts-title' },
+        el('div', { class: 'ml-block-head' },
+          el('p', { class: 'mini-label', text: 'MODEL FIGURES' }),
+          el('h3', { class: 'ml-panel-title', id: 'ml-charts-title', text: 'What the model learned' })
+        ),
+        buildFigureGrid(mlCharts, {
+          idPrefix: 'ml-figure-', labelPrefix: 'Model figure', a11yPrefix: 'model figure', gridClass: 'figures-grid ml-figures',
+        })
+      ));
+    }
+
+    const details = [
+      mlPerClassDetails(ml, task),
+      mlFeaturesDetails(ml),
+      mlCaveatsDetails(ml),
+    ].filter(Boolean);
+    if (details.length) wrap.append(el('div', { class: 'ml-details-stack' }, details));
+
+    wrap.append(mlRetrainDetails(report));
+    return wrap;
+  }
+
+  function buildModelSection(report) {
+    const ml = obj(report.ml);
+    if (mlIsTrained(ml)) return buildMlResults(report, ml);
+    return buildMlTrainPrompt(report);
+  }
+
+  function buildMlTrainPrompt(report) {
+    return el('div', { class: 'ml ml-empty' },
+      el('div', { class: 'ml-promo' },
+        el('span', { class: 'ml-promo-icon', 'aria-hidden': 'true' }, icon('chart', 21)),
+        el('div', { class: 'ml-promo-copy' },
+          el('h3', { class: 'ml-promo-title', text: 'Train an optional predictive model' }),
+          el('p', { text: "Lumen can compare classifiers or regressors on this report's cleaned data, choose the strongest by cross-validation, and measure it on a held-out test set. The model, its figures and a downloadable model report are added here and to the main PDF." })
+        )
+      ),
+      buildMlTrainPanel(report, { variant: 'fresh' })
+    );
+  }
+
+  function buildMlTrainPanel(report, opts = {}) {
+    const variant = opts.variant === 'retrain' ? 'retrain' : 'fresh';
+    const prefix = variant === 'retrain' ? 'ml-retrain' : 'ml-train';
+    const reportId = str(report && report.id);
+    const root = el('div', { class: 'ml-train-panel', 'data-ml-train': variant });
+    let options = null;
+    let selection = null;
+    let requestSeq = 0;
+
+    function initialOptions() {
+      const own = report && report.ml_options;
+      if (own && typeof own === 'object' && (typeof own.ml_ready === 'boolean' || arr(own.columns).length)) return own;
+      if (state.report.id === reportId && state.report.mlOptionsFor === reportId && state.report.mlOptions) {
+        return state.report.mlOptions;
+      }
+      return null;
+    }
+
+    function renderLoading() {
+      clear(root);
+      root.append(el('div', { class: 'ml-loading', role: 'status' },
+        el('span', { class: 'ml-spinner', 'aria-hidden': 'true' }),
+        el('span', { text: 'Loading modelling options…' })
+      ));
+    }
+
+    function renderOptionsError(message) {
+      clear(root);
+      const retry = el('button', { type: 'button', class: 'btn btn-outline btn-sm' }, icon('refresh', 15), 'Try again');
+      retry.addEventListener('click', loadOptions);
+      root.append(el('div', { class: 'ml-options-error', role: 'alert' },
+        icon('alert', 16),
+        el('div', { class: 'ml-options-error-copy' },
+          el('p', { text: "Predictive modelling options couldn't be loaded." }),
+          el('p', { class: 'ml-options-error-detail', text: message || 'Please try again.' })
+        ),
+        retry
+      ));
+    }
+
+    function renderUnavailable(o, message) {
+      clear(root);
+      const notes = arr(o.notes).filter(nonEmpty);
+      root.append(el('div', { class: 'ml-unavailable' },
+        el('div', { class: 'ml-status ml-status-muted', role: 'status' },
+          icon('info', 15),
+          el('span', { text: message || "Predictive modelling isn't available for this table." })
+        ),
+        notes.length ? mlNotesList(notes) : null,
+        el('button', { type: 'button', class: 'btn btn-outline', id: prefix + '-submit', disabled: true, title: 'Predictive modelling is unavailable for this table' },
+          icon('flask', 17), el('span', { text: 'Train predictive model' }))
+      ));
+    }
+
+    function showError(message) {
+      const box = document.getElementById(prefix + '-error');
+      const submit = document.getElementById(prefix + '-submit');
+      if (submit) {
+        submit.disabled = false;
+        submit.classList.remove('is-loading');
+      }
+      if (!box) return;
+      clear(box);
+      box.append(icon('alert', 16), el('span', { text: message || 'The model could not be trained. Please try again.' }));
+      box.hidden = false;
+      try {
+        const rect = box.getBoundingClientRect();
+        if (rect.top < 90 || rect.bottom > window.innerHeight - 16) {
+          box.scrollIntoView({ behavior: motionOK() ? 'smooth' : 'auto', block: 'center' });
+        }
+        box.focus({ preventScroll: true });
+      } catch (e) { /* ignore */ }
+    }
+
+    function renderForm(focusId) {
+      clear(root);
+      options = mlOptionsShape(options);
+      selection = mlNormalizeSelection(options, selection);
+      if (!options.ml_ready) {
+        renderUnavailable(options, "Predictive modelling isn't available for this table.");
+        return;
+      }
+      if (!mlEligibleColumns(options).length) {
+        renderUnavailable(options, 'No column has enough usable values to model.');
+        return;
+      }
+
+      const form = el('form', { class: 'ml-train-form', novalidate: true });
+      const chooser = buildMlChooser(prefix, options, selection, (next) => {
+        const activeId = document.activeElement && document.activeElement.id && root.contains(document.activeElement)
+          ? document.activeElement.id
+          : prefix + '-target';
+        selection = mlNormalizeSelection(options, next);
+        renderForm(activeId);
+      }, { showNotes: true });
+      const errorBox = el('p', { class: 'form-error ml-train-error', id: prefix + '-error', role: 'alert', tabindex: '-1', hidden: true });
+      const statusEl = el('p', { class: 'visually-hidden', role: 'status', 'aria-live': 'polite' });
+      const submit = el('button', { type: 'submit', class: 'btn btn-ink', id: prefix + '-submit' },
+        icon('flask', 17), el('span', { text: 'Train predictive model' }));
+
+      form.append(chooser, errorBox,
+        el('div', { class: 'ml-train-actions' },
+          submit,
+          el('p', { class: 'ml-train-hint' }, icon('clock', 14), el('span', { text: 'Runs locally · usually one to two minutes' }))
+        ),
+        statusEl
+      );
+      form.addEventListener('submit', (event) => {
+        event.preventDefault();
+        if (state.overlay) return;
+        errorBox.hidden = true;
+        clear(errorBox);
+        const sel = mlNormalizeSelection(options, selection);
+        const col = mlColumnFor(options, sel.target);
+        if (!col || !arr(col.eligible_tasks).length) {
+          showError('Choose a target column first.');
+          return;
+        }
+        const payload = { target: sel.target, task: sel.task || 'auto' };
+        if (mlPositiveClassRelevant(col, sel.task) && sel.positiveClass) payload.positive_class = sel.positiveClass;
+        const taskText = taskLabel(sel.task === 'auto' ? mlRecommendedTask(col) : sel.task) || 'Auto';
+        submit.disabled = true;
+        submit.classList.add('is-loading');
+        submitModelTraining(report, payload, {
+          targetLabel: nonEmpty(col.label) ? col.label : col.name,
+          taskText,
+          showError,
+        });
+      });
+
+      root.append(form);
+      if (focusId) {
+        const node = document.getElementById(focusId);
+        if (node && root.contains(node) && typeof node.focus === 'function' && !node.disabled) {
+          try { node.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+
+    function loadOptions() {
+      const own = initialOptions();
+      if (own) {
+        options = mlOptionsShape(own);
+        selection = mlDefaultSelection(options);
+        renderForm();
+        return;
+      }
+      clear(root);
+      renderLoading();
+      const seq = ++requestSeq;
+      const token = state.routeToken;
+      fetchJson('/api/reports/' + encodeURIComponent(reportId) + '/ml-options')
+        .then((data) => {
+          if (seq !== requestSeq || token !== state.routeToken || state.report.id !== reportId || !root.isConnected) return;
+          const shaped = mlOptionsShape(data);
+          state.report.mlOptions = shaped;
+          state.report.mlOptionsFor = reportId;
+          options = shaped;
+          selection = mlDefaultSelection(options);
+          renderForm();
+        })
+        .catch((err) => {
+          if (seq !== requestSeq || token !== state.routeToken || state.report.id !== reportId || !root.isConnected) return;
+          renderOptionsError(err && err.message ? err.message : '');
+        });
+    }
+
+    loadOptions();
+    return root;
+  }
+
+  async function submitModelTraining(report, payload, ui) {
+    if (state.overlay) return;
+    const reportId = str(report && report.id) || state.report.id;
+    const token = state.routeToken;
+    const file = obj(report.file);
+    const subject = nonEmpty(report.report_title) ? str(report.report_title) : (nonEmpty(file.name) ? str(file.name) : 'this report');
+    openOverlay({
+      fileName: subject,
+      note: 'Target: ' + (ui && nonEmpty(ui.targetLabel) ? ui.targetLabel : payload.target) + ' · ' + (ui && ui.taskText ? ui.taskText : 'Auto'),
+      mode: 'train',
+      mlNote: 'Lumen is comparing candidate models, then evaluating the winner on a held-out test set. This can take one to two minutes.',
+    });
+    try {
+      const updated = await fetchJson('/api/reports/' + encodeURIComponent(reportId) + '/model', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!updated || typeof updated !== 'object' || typeof updated.id !== 'string' || !updated.id) {
+        throw new Error('The local service returned an incomplete report. Please try again.');
+      }
+      await finishOverlaySuccess();
+      closeOverlay();
+      if (token !== state.routeToken || state.report.id !== reportId) return;
+      state.report.data = updated;
+      state.report.mlOptions = null;
+      state.report.mlOptionsFor = null;
+      const main = document.getElementById('main');
+      if (main) buildReportView(main, updated, { focusSection: 'sec-model' });
+    } catch (err) {
+      closeOverlay();
+      if (token !== state.routeToken || state.report.id !== reportId) return;
+      const message = err && err.message ? err.message : 'The model could not be trained. Please try again.';
+      if (ui && typeof ui.showError === 'function') ui.showError(message);
+      else openMessageDialog({ title: "The model couldn't be trained", message, tone: 'error' });
+    }
+  }
+
+  function mlRetrainDetails(report) {
+    const slot = el('div', { class: 'ml-details-body', id: 'ml-retrain-body' });
+    const details = el('details', { class: 'ml-details ml-retrain', id: 'ml-retrain' },
+      mlDetailSummary('refresh', 'Train a different target', 'Replace this model with one trained on another column'),
+      slot
+    );
+    let loaded = false;
+    details.addEventListener('toggle', () => {
+      if (!details.open || loaded) return;
+      loaded = true;
+      slot.append(el('p', { class: 'ml-retrain-intro', text: "Choose another target and Lumen will train a new model on this report's cleaned data, replacing the current model. The report and its PDF update when it finishes." }));
+      slot.append(buildMlTrainPanel(report, { variant: 'retrain' }));
+    });
+    return details;
+  }
+
   function buildReportCta(report) {
     const pdfUrl = safeLocalUrl(report.pdf_url);
     const hasPdf = Boolean(report.pdf_available && pdfUrl);
@@ -2698,13 +4117,18 @@
     update();
   }
 
-  function buildReportView(main, report) {
+  function buildReportView(main, report, opts = {}) {
+    if (typeof state.report.scrollCleanup === 'function') {
+      try { state.report.scrollCleanup(); } catch (e) { /* ignore */ }
+      state.report.scrollCleanup = null;
+    }
     const charts = validCharts(report);
     const tests = arr(report.tests).filter((t) => t && typeof t === 'object');
     const dict = arr(report.data_dictionary).filter((x) => x && typeof x === 'object');
     const findings = arr(report.findings).filter((f) => f && typeof f === 'object');
     const sig = obj(report.significance);
     const alpha = alphaPct(sig.alpha);
+    const ml = obj(report.ml);
 
     const defs = [];
     defs.push({
@@ -2735,6 +4159,13 @@
         content: buildTests(report),
       });
     }
+    defs.push({
+      id: 'sec-model', label: 'Model', eyebrow: 'PREDICTIVE MODELLING', title: 'Predictive modelling',
+      lede: mlIsTrained(ml)
+        ? 'How Lumen chose, tested and explained a predictive model for this table.'
+        : 'Optional — train a predictive model on this report’s cleaned data without starting over.',
+      content: buildModelSection(report),
+    });
     if (hasDescriptives(report) || dict.length) {
       defs.push({
         id: 'sec-data', label: 'Data', eyebrow: 'DATA & DESCRIPTIVES', title: 'The numbers behind the report',
@@ -2773,6 +4204,19 @@
     updateNavPdf(report);
     setupReportScrollSpy(defs.map((d) => d.id));
     focusMain();
+    if (opts && opts.focusSection) {
+      const target = document.getElementById(opts.focusSection);
+      const heading = target ? target.querySelector('.rs-title') : null;
+      const focusSection = opts.focusSection;
+      requestAnimationFrame(() => {
+        if (!target || !document.body.contains(target)) return;
+        if (heading) {
+          heading.setAttribute('tabindex', '-1');
+          try { heading.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+        }
+        scrollToId(focusSection);
+      });
+    }
   }
 
   /* ======================================================================

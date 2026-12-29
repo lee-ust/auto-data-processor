@@ -1029,7 +1029,7 @@ def _categorical_table(report: dict[str, Any], S: dict[str, ParagraphStyle]) -> 
     if not rows:
         return []
     widths = [116, 28, 40, 94, 198]
-    headers = ["Variable", "n", "Categories", "Most common", "Distribution (top categories)"]
+    headers = ["Variable", "n", "Levels", "Most common", "Distribution (top levels)"]
     data: list[list[Any]] = [[_cell(h, S["cell_header_center"] if i not in (0, 4) else S["cell_header"]) for i, h in enumerate(headers)]]
     for r in rows:
         var_cell = [Paragraph(_esc(r.get("label", r.get("column", ""))), S["var"])]
@@ -1099,9 +1099,260 @@ def _section_descriptives(report: dict[str, Any], S: dict[str, ParagraphStyle]) 
     return out
 
 
-def _section_method(report: dict[str, Any], S: dict[str, ParagraphStyle]) -> list[Flowable]:
+def _ml_value(value: Any, fmt: str | None) -> str:
+    if value is None:
+        return "—"
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    if not math.isfinite(f):
+        return "—"
+    if fmt == "percent":
+        return f"{f * 100:.1f}%"
+    if fmt == "percent_plain":
+        return f"{f:.1f}%"
+    if fmt == "decimal3":
+        return f"{f:.3f}"
+    if fmt == "number":
+        ax = abs(f)
+        if ax >= 1000:
+            return f"{f:,.0f}"
+        if ax >= 10:
+            return f"{f:,.2f}"
+        return f"{f:,.3f}"
+    return f"{f:.3f}"
+
+
+def _metric_cards_ml(ml: dict[str, Any], S: dict[str, ParagraphStyle]) -> Table:
+    cards = list(ml.get("metrics_cards") or [])[:4]
+    while len(cards) < 4:
+        cards.append({"label": "", "value": None, "format": "decimal3", "hint": ""})
+    bg = [SOFT_CREAM, SOFT_TEAL, SOFT_GOLD, SOFT_CORAL]
+    accents = [CORAL, TEAL, GOLD, CORAL]
+    label_cells = [Paragraph(_esc(c.get("label", "")).upper(), S["chip_label"]) for c in cards]
+    value_cells = [Paragraph(_esc(_ml_value(c.get("value"), c.get("format"))), S["stat_value"]) for c in cards]
+    hint_cells = [Paragraph(_esc(c.get("hint", "")), S["note"]) for c in cards]
+    table = Table([label_cells, value_cells, hint_cells], colWidths=[CONTENT_W / 4] * 4, hAlign="LEFT")
+    style = [
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, 0), 9),
+        ("BOTTOMPADDING", (0, 0), (-1, 0), 1),
+        ("TOPPADDING", (0, 1), (-1, 1), 0),
+        ("BOTTOMPADDING", (0, 1), (-1, 1), 2),
+        ("TOPPADDING", (0, 2), (-1, 2), 0),
+        ("BOTTOMPADDING", (0, 2), (-1, 2), 9),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("BOX", (0, 0), (-1, -1), 0.6, LINE),
+        ("LINEBEFORE", (1, 0), (-1, -1), 0.5, LINE),
+    ]
+    for i in range(4):
+        style.append(("BACKGROUND", (i, 0), (i, -1), bg[i]))
+        style.append(("LINEABOVE", (i, 0), (i, 0), 2.6, accents[i]))
+    table.setStyle(TableStyle(style))
+    return table
+
+
+def _leaderboard_table(ml: dict[str, Any], S: dict[str, ParagraphStyle]) -> Table:
+    task = ml.get("task")
+    rows = list(ml.get("leaderboard") or [])
+    if task == "classification":
+        headers = ["#", "Model", "Family", "CV AUC", "± SD", "Test acc.", "Test AUC", "Test F1"]
+        widths = [18, 104, 82, 40, 30, 48, 46, 46]
+        test_keys = ["accuracy", "roc_auc", "f1"]
+        test_headers = ["Test acc.", "Test AUC", "Test F1"]
+    else:
+        headers = ["#", "Model", "Family", "CV R²", "± SD", "Test R²", "Test RMSE", "Test MAE"]
+        widths = [18, 104, 82, 40, 30, 46, 48, 48]
+        test_keys = ["r2", "rmse", "mae"]
+        test_headers = ["Test R²", "Test RMSE", "Test MAE"]
+    # Use the task-specific labels in positions 5–7.
+    headers = headers[:5] + test_headers
+    data: list[list[Any]] = [
+        [_cell(h, S["cell_header_center"] if i not in (1, 2) else S["cell_header"]) for i, h in enumerate(headers)]
+    ]
+    for row in rows:
+        tm = row.get("test_metrics") or {}
+        cells: list[Any] = [
+            _cell(_fmt_int(row.get("rank")), S["cell_center"]),
+            _cell(_esc(row.get("name", "")), S["cell"]),
+            _cell(_esc(row.get("family", "")), S["cell"]),
+            _cell(_fmt(row.get("cv_mean"), 3), S["cell_center"]),
+            _cell(_fmt(row.get("cv_std"), 3), S["cell_center"]),
+        ]
+        for key in test_keys:
+            value = tm.get(key)
+            if value is None:
+                txt = "—"
+            elif key in {"accuracy", "f1", "roc_auc", "r2"}:
+                txt = f"{float(value):.3f}"
+            else:
+                v = float(value)
+                txt = f"{v:,.3g}"
+            cells.append(_cell(txt, S["cell_center"]))
+        data.append(cells)
+    table = _data_table(data, widths, S)
+    best_id = (ml.get("best_model") or {}).get("id")
+    for row in rows:
+        if row.get("id") == best_id:
+            best_rank = int(row.get("rank") or 0)
+            table.setStyle(TableStyle([("BACKGROUND", (0, best_rank), (-1, best_rank), SOFT_CORAL)]))
+            break
+    return table
+
+
+def _model_figure_boxes(
+    charts: list[dict[str, Any]], charts_dir: Path, S: dict[str, ParagraphStyle], *, max_h: int = 262
+) -> list[Table]:
+    boxes: list[Table] = []
+    for i, chart in enumerate(charts, start=1):
+        path = charts_dir / str(chart.get("file", ""))
+        if not path.is_file():
+            continue
+        try:
+            with PILImage.open(path) as im:
+                iw, ih = im.size
+            aspect = iw / max(1, ih)
+            target_w = CONTENT_W - 24
+            w = target_w
+            h = w / aspect
+            if h > max_h:
+                h = max_h
+                w = h * aspect
+            image = Image(str(path), width=w, height=h, hAlign="CENTER")
+        except Exception:
+            continue
+        block = [
+            Paragraph(f"MODEL FIGURE {i:02d}", S["kicker"]),
+            Paragraph(_esc(chart.get("title", "")), S["figure_title"]),
+            Spacer(1, 4),
+            image,
+            Spacer(1, 5),
+            Paragraph(_esc(chart.get("subtitle", "")), S["note"]),
+            Paragraph(_esc(chart.get("caption", "")), S["small"]),
+        ]
+        box = Table([[block]], colWidths=[CONTENT_W], hAlign="LEFT")
+        box.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), WHITE),
+                    ("BOX", (0, 0), (-1, -1), 0.6, LINE),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                    ("TOPPADDING", (0, 0), (-1, -1), 10),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ]
+            )
+        )
+        boxes.append(box)
+    return boxes
+
+
+def _section_ml(report: dict[str, Any], S: dict[str, ParagraphStyle], charts_dir: Path) -> list[Flowable]:
+    ml = report.get("ml") if isinstance(report.get("ml"), dict) else None
+    if not ml:
+        return []
     out: list[Flowable] = []
-    out += _header("07 / Reading with care", "Method, limitations & next steps", S)
+    out += _header("07 / Predictive modelling", "Model performance", S)
+    best = ml.get("best_model") or {}
+    ds = ml.get("dataset") or {}
+    planner = ml.get("planner") or {}
+    selection = ml.get("selection_metric") or {}
+    task_source = {"user": "Your choice", "ai": "Local model", "heuristic": "Rules (heuristic)"}.get(ml.get("task_source"), str(ml.get("task_source") or "—"))
+    models_source = {"ai": "Local model shortlist", "ai+fallback": "Model + rules fallback", "rules": "Rules shortlist"}.get(ml.get("models_source"), str(ml.get("models_source") or "—"))
+    out.append(
+        _chips(
+            ["Best model", "Task", "Target", "Models compared"],
+            [best.get("name", "—"), f"{ml.get('task_label', '—')} · {task_source}", ml.get("target_label", ml.get("target", "—")), f"{len(ml.get('leaderboard') or [])}"],
+            [CONTENT_W * 0.30, CONTENT_W * 0.25, CONTENT_W * 0.25, CONTENT_W * 0.20],
+            S,
+        )
+    )
+    out.append(Spacer(1, 11))
+    narrative = ml.get("narrative") or {}
+    out.append(_callout(narrative.get("headline", "Model summary"), narrative.get("summary", ""), S, accent=TEAL))
+    out.append(Spacer(1, 11))
+    out.append(_metric_cards_ml(ml, S))
+    out.append(Spacer(1, 4))
+    metric_scope = ml.get("positive_class")
+    scope_note = (
+        f"Classification metrics describe the positive class '{metric_scope}' unless marked as macro or balanced."
+        if metric_scope
+        else ("Classification metrics use macro averages across classes unless otherwise noted." if ml.get("task") == "classification" else "Regression metrics are on the original target scale.")
+    )
+    out.append(Paragraph(_esc(scope_note), S["note"]))
+    out.append(Spacer(1, 5))
+    out.append(Paragraph("How the winner was chosen", S["h2"]))
+    out.append(
+        Paragraph(
+            f"<b>Selection metric:</b> {_esc(selection.get('label', 'Cross-validation'))}. "
+            f"The cleaned table was split into {_fmt_int(ds.get('n_train'))} training records and {_fmt_int(ds.get('n_test'))} held-out test records "
+            f"(test fraction {float(ds.get('test_size') or 0):.0%}, random seed {ds.get('random_state', 42)}); "
+            f"{ds.get('cv_folds', '—')}-fold cross-validation was used on the training split only. "
+            f"{_fmt_int(len(ml.get('leaderboard') or []))} models across {len({r.get('family') for r in (ml.get('leaderboard') or [])})} families were compared. "
+            f"Task source: {_esc(task_source)}; model shortlist: {_esc(models_source)}"
+            + (f"; planner latency {float(planner.get('latency_ms') or 0) / 1000:.1f} s" if planner.get("latency_ms") is not None else "")
+            + ".",
+            S["body"],
+        )
+    )
+    reason = ml.get("task_reason")
+    if reason:
+        out.append(Paragraph("<b>Task reasoning.</b> " + _esc(reason), S["small"]))
+    if ds.get("rows_dropped_missing_target"):
+        out.append(Paragraph(f"{_fmt_int(ds.get('rows_dropped_missing_target'))} rows with a missing target were excluded before modelling.", S["note"]))
+    out.append(Spacer(1, 4))
+    out.append(
+        KeepTogether(
+            [
+                CondPageBreak(150),
+                Paragraph("Model leaderboard", S["h2"]),
+                _leaderboard_table(ml, S),
+                Spacer(1, 3),
+                Paragraph(
+                    "The winner is the model with the highest mean cross-validation score on the training split. "
+                    "Test columns are shown for all models for reference; they did not influence model selection.",
+                    S["note"],
+                ),
+            ]
+        )
+    )
+    out.append(Spacer(1, 7))
+    out.append(Paragraph("Reading the model", S["h2"]))
+    caveats = narrative.get("caveats") or []
+    if caveats:
+        out += _bullets([_esc(c) for c in caveats[:3]], S, "bullet_small")
+    ml_warnings = ml.get("warnings") or []
+    if ml_warnings:
+        out.append(Paragraph("Model notes & adjustments", S["h2"]))
+        out += _bullets([_esc(w) for w in ml_warnings[:6]], S, "bullet_small")
+    excluded = ml.get("excluded_features") or []
+    if excluded:
+        out.append(Spacer(1, 2))
+        out.append(Paragraph("<b>Not used as predictors:</b> " + _esc(", ".join(f"{x.get('label', x.get('name'))} ({x.get('reason')})" for x in excluded[:8])), S["small"]))
+    out.append(Spacer(1, 5))
+    boxes = _model_figure_boxes(list(ml.get("charts") or []), charts_dir, S)
+    if boxes:
+        out.append(CondPageBreak(160))
+        out.append(Paragraph("Model figures", S["h2"]))
+        out.append(Spacer(1, 1))
+        for box in boxes:
+            out.append(KeepTogether([box, Spacer(1, 10)]))
+    out.append(Spacer(1, 6))
+    if ml.get("model_report_available"):
+        out.append(
+            Paragraph(
+                "A standalone Model Performance Report PDF with the same leaderboard, figures and interpretation is available from the web report alongside this full report.",
+                S["note"],
+            )
+        )
+    return out
+
+
+def _section_method(report: dict[str, Any], S: dict[str, ParagraphStyle], number: str = "07") -> list[Flowable]:
+    out: list[Flowable] = []
+    out += _header(f"{number} / Reading with care", "Method, limitations & next steps", S)
     narrative = report.get("narrative", {})
     sig = report.get("significance", {})
     method_paras = [
@@ -1112,6 +1363,13 @@ def _section_method(report: dict[str, Any], S: dict[str, ParagraphStyle]) -> lis
     ]
     for p in method_paras:
         out.append(Paragraph(p, S["body"]))
+    if isinstance(report.get("ml"), dict):
+        out.append(
+            Paragraph(
+                "The optional predictive model is handled as a separate workflow: numeric features are median-imputed and standardised, categorical features are most-frequent-imputed and one-hot encoded with rare/unknown levels ignored, and every candidate model is trained inside a full preprocessing pipeline. Models are compared and selected only by cross-validation on the training split; the winner — and each candidate for reference in the leaderboard — is also scored on a held-out test set (20%, or a slightly larger stratified test set for small multiclass targets) that does not influence selection. Permutation importance is measured on the held-out test set. The local model chooses the task, positive class (binary classification) and a shortlist of model families; it never computes metrics. Results are predictive associations, not causal effects, and require external validation before deployment.",
+                S["body"],
+            )
+        )
     out.append(Paragraph("Limitations", S["h2"]))
     out += _bullets([_esc(c) for c in narrative.get("caveats", [])], S, "bullet_small")
     out.append(Paragraph("Suggested next steps", S["h2"]))
@@ -1128,7 +1386,7 @@ def _section_dictionary(report: dict[str, Any], S: dict[str, ParagraphStyle]) ->
     if not rows:
         return out
     widths = [104, 46, 62, 30, 42, 175]
-    headers = ["Column", "Type", "Role", "Unique", "Missing", "Why this role"]
+    headers = ["Column", "Type", "Role", "Uniq.", "Missing", "Why this role"]
     data: list[list[Any]] = [[_cell(h, S["cell_header_center"] if i in (1, 2, 3, 4) else S["cell_header"]) for i, h in enumerate(headers)]]
     for r in rows:
         var_cell = [Paragraph(_esc(r.get("name", "")), S["var"])]
@@ -1196,7 +1454,10 @@ def generate_pdf(report: dict[str, Any], directory: Path, output_path: Path) -> 
     story += _section_tests(report, S)
     story += _section_figures(report, S, charts_dir)
     story += _section_descriptives(report, S)
-    story += _section_method(report, S)
+    has_ml = isinstance(report.get("ml"), dict)
+    if has_ml:
+        story += _section_ml(report, S, charts_dir)
+    story += _section_method(report, S, number="08" if has_ml else "07")
     story += _section_dictionary(report, S)
     doc = _Doc(str(output_path), report)
     doc.build(story, canvasmaker=NumberedCanvas)
