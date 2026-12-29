@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import joblib
+
 from .charts import render_charts
 from .config import ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, REPORTS_DIR
 from .ingest import (
@@ -21,7 +23,15 @@ from .ingest import (
     read_table,
 )
 from .llm import plan_analysis, revalidate_plan
-from .ml_engine import MLDataError, preview_dataset, train_ml_workflow
+from .ml_engine import (
+    MLDataError,
+    build_model_try_fields,
+    predict_try_record,
+    prepare_ml_data,
+    preview_dataset,
+    task_label,
+    train_ml_workflow,
+)
 from .samples import read_sample
 from .stats_engine import label_column, run_analysis
 from .storage import load_report, new_report_id, report_dir, save_report
@@ -486,6 +496,130 @@ def add_model_to_report(
     _generate_report_pdfs(report, directory)
     save_report(report)
     return report
+
+
+def _model_try_context(report_id: str) -> dict[str, Any]:
+    """Load the report, its saved pipeline and the prepared feature reference."""
+    report = load_report(report_id)
+    directory = report_dir(report_id)
+    ml = report.get("ml") if isinstance(report.get("ml"), dict) else None
+    if not ml or not ml.get("target"):
+        raise MLDataError("No predictive model has been trained for this report. Train one first, then try it.")
+    artifact_path = directory / "models" / "best_model.joblib"
+    if not artifact_path.is_file():
+        raise MLDataError("The saved model file is missing. Retrain the model, then try again.")
+    try:
+        artifact = joblib.load(artifact_path)
+    except Exception as exc:
+        logger.exception("Could not load the saved model for report %s", report_id)
+        raise MLDataError("The saved model could not be loaded. Retrain the model, then try again.") from exc
+    if not isinstance(artifact, dict) or "pipeline" not in artifact:
+        raise MLDataError("The saved model file is not valid. Retrain the model, then try again.")
+    task = str(artifact.get("task") or "").strip().lower()
+    target = str(artifact.get("target") or "").strip()
+    if task not in {"classification", "regression"} or not target:
+        raise MLDataError("The saved model file is incomplete. Retrain the model, then try again.")
+    if str(ml.get("task") or "").strip().lower() != task or str(ml.get("target") or "") != target:
+        raise MLDataError("The saved model does not match this report. Retrain the model before using it.")
+    artifact_features = artifact.get("feature_metadata")
+    if not isinstance(artifact_features, list) or not artifact_features:
+        raise MLDataError("The saved model has no feature metadata. Retrain the model, then try again.")
+
+    df, ml_profile = _load_cleaned_for_report(report, directory)
+    prepared = prepare_ml_data(df, target, task, profile=ml_profile)
+    prepared_features = prepared["features"]
+    if [(f.get("name"), f.get("kind")) for f in prepared_features] != [
+        (f.get("name"), f.get("kind")) for f in artifact_features
+    ]:
+        raise MLDataError("The saved model no longer matches the columns in this table. Retrain the model before using it.")
+    artifact_classes = [str(c) for c in (artifact.get("classes") or [])]
+    if task == "classification" and len(artifact_classes) < 2:
+        raise MLDataError("The saved classifier has no usable class labels. Retrain the model, then try again.")
+    return {
+        "report": report,
+        "ml": ml,
+        "artifact": artifact,
+        "prepared": prepared,
+        "task": task,
+        "target": target,
+        "classes": artifact_classes,
+    }
+
+
+def get_model_inputs(report_id: str) -> dict[str, Any]:
+    """Describe the form fields and context needed to try a trained model."""
+    context = _model_try_context(report_id)
+    artifact = context["artifact"]
+    prepared = context["prepared"]
+    ml = context["ml"]
+    target = context["target"]
+    task = context["task"]
+    fields = build_model_try_fields(prepared["X"], prepared["features"])
+    target_summary = None
+    if task == "regression":
+        target_values = prepared["y"]
+        target_summary = {
+            "min": round(float(target_values.min()), 6),
+            "median": round(float(target_values.median()), 6),
+            "max": round(float(target_values.max()), 6),
+            "n": int(target_values.size),
+        }
+    best = ml.get("best_model") if isinstance(ml.get("best_model"), dict) else {}
+    return {
+        "available": True,
+        "task": task,
+        "task_label": task_label(task),
+        "target": target,
+        "target_label": prepared.get("target_label") or ml.get("target_label") or label_column(target),
+        "positive_class": artifact.get("positive_class"),
+        "classes": context["classes"],
+        "features": fields,
+        "target_summary": target_summary,
+        "n_eligible_rows": int(len(prepared["X"])),
+        "model": {
+            "id": best.get("id") or artifact.get("best_model_id"),
+            "name": best.get("name") or "The saved model",
+            "family": best.get("family"),
+        },
+    }
+
+
+def predict_with_model(report_id: str, values: dict[str, Any] | None) -> dict[str, Any]:
+    """Run one user-supplied feature record through the saved local pipeline."""
+    context = _model_try_context(report_id)
+    artifact = context["artifact"]
+    prepared = context["prepared"]
+    ml = context["ml"]
+    result = predict_try_record(
+        artifact["pipeline"],
+        prepared["X"],
+        prepared["features"],
+        values,
+        task=context["task"],
+        classes=context["classes"],
+        positive_class=artifact.get("positive_class"),
+    )
+    warnings_list: list[str] = []
+    if result.get("missing_inputs"):
+        warnings_list.append(
+            "Blank field(s) were filled by the model's learned defaults: " + ", ".join(result["missing_inputs"]) + "."
+        )
+    if result.get("outside_training_range"):
+        warnings_list.append(
+            "Value(s) outside the range seen in training were supplied for: "
+            + ", ".join(result["outside_training_range"])
+            + ". This prediction extrapolates and may be less reliable."
+        )
+    best = ml.get("best_model") if isinstance(ml.get("best_model"), dict) else {}
+    result["warnings"] = warnings_list
+    result.update(
+        {
+            "target": context["target"],
+            "target_label": prepared.get("target_label") or ml.get("target_label") or label_column(context["target"]),
+            "model": {"id": best.get("id"), "name": best.get("name") or "The saved model"},
+        }
+    )
+    return result
 
 
 def delete_model_artifacts(report: dict[str, Any], directory: Path) -> None:

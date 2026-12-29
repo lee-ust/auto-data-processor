@@ -1280,7 +1280,7 @@ def train_ml_workflow(
         "feature_metadata": features,
         "classes": classes,
         "positive_class": positive_label,
-        "lumen_version": "1.1.0",
+        "lumen_version": "1.2.0",
     }
     joblib.dump(artifact_payload, artifact_path, compress=3)
     artifact_size = int(artifact_path.stat().st_size)
@@ -1381,3 +1381,223 @@ def train_ml_workflow(
         },
     }
     return ml_result
+
+
+# ---------------------------------------------------------------------------
+# Interactive "try the model" helpers
+# ---------------------------------------------------------------------------
+
+
+def _plain_scalar(value: Any) -> Any:
+    """Convert a pandas/numpy scalar to a JSON-friendly Python value."""
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, (str, bool, int, float)):
+        return value
+    return str(value)
+
+
+def _input_is_blank(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip() == ""
+    if isinstance(value, (float, np.floating)):
+        return not math.isfinite(float(value))
+    return False
+
+
+def build_model_try_fields(X: pd.DataFrame, features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Describe the inputs needed to use a fitted pipeline.
+
+    Numeric fields are prefilled with their median, categorical fields with the
+    most common level. These defaults describe the scored population; they are
+    only suggestions and the pipeline's own imputers still handle blank values.
+    """
+    fields: list[dict[str, Any]] = []
+    for meta in features:
+        name = meta["name"]
+        label = meta.get("label") or label_column(name)
+        column = X[name]
+        if meta.get("kind") == "numeric":
+            values = pd.to_numeric(column, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            field: dict[str, Any] = {"name": name, "label": label, "kind": "numeric"}
+            if not values.empty:
+                median = _safe_float(float(values.median()))
+                field.update(
+                    {
+                        "default": median,
+                        "median": median,
+                        "min": _safe_float(float(values.min())),
+                        "max": _safe_float(float(values.max())),
+                        "n": int(values.size),
+                    }
+                )
+            fields.append(field)
+        else:
+            counts: dict[str, int] = {}
+            for value in column.dropna().tolist():
+                text = _label_value(value)
+                if text == "":
+                    continue
+                counts[text] = counts.get(text, 0) + 1
+            options = [
+                {"label": key, "count": int(count)}
+                for key, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            ]
+            fields.append(
+                {
+                    "name": name,
+                    "label": label,
+                    "kind": "categorical",
+                    "default": options[0]["label"] if options else None,
+                    "options": options,
+                }
+            )
+    return fields
+
+
+def predict_try_record(
+    pipeline: Any,
+    X_reference: pd.DataFrame,
+    features: list[dict[str, Any]],
+    values: dict[str, Any] | None,
+    *,
+    task: str,
+    classes: list[str],
+    positive_class: str | None = None,
+) -> dict[str, Any]:
+    """Validate a single record and run it through the saved fitted pipeline.
+
+    The pipeline includes all preprocessing, so raw feature values (not
+    pre-scaled or one-hot encoded values) are expected here.
+    """
+    if not isinstance(values, dict):
+        raise MLDataError("Provide the feature values as a JSON object.")
+    provided = {str(key): value for key, value in values.items()}
+    feature_names = [meta["name"] for meta in features]
+    unknown = sorted(set(provided) - set(feature_names))
+    if unknown:
+        listed = ", ".join(repr(name) for name in unknown[:5])
+        raise MLDataError(
+            f"Unknown model input field{'s' if len(unknown) != 1 else ''}: {listed}. "
+            "Enter values only for the model's feature fields."
+        )
+
+    record: dict[str, Any] = {}
+    missing: list[str] = []
+    outside_range: list[str] = []
+    for meta in features:
+        name = meta["name"]
+        label = meta.get("label") or label_column(name)
+        value = provided.get(name)
+        if _input_is_blank(value):
+            record[name] = np.nan
+            missing.append(label)
+            continue
+        if meta.get("kind") == "numeric":
+            if isinstance(value, bool):
+                raise MLDataError(f"'{label}' must be a number.")
+            try:
+                number = float(value) if isinstance(value, (int, float, np.integer, np.floating)) else float(str(value).strip())
+            except (TypeError, ValueError):
+                raise MLDataError(f"'{label}' must be a number.") from None
+            if not math.isfinite(number):
+                raise MLDataError(f"'{label}' must be a finite number.")
+            reference = pd.to_numeric(X_reference[name], errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            if not reference.empty and (number < float(reference.min()) or number > float(reference.max())):
+                outside_range.append(label)
+            record[name] = number
+            continue
+
+        # Categorical: match a level seen when the model was trained, then send
+        # the original typed value (string, bool, number) to the pipeline.
+        raw_by_label: dict[str, Any] = {}
+        for candidate in X_reference[name].dropna().unique().tolist():
+            candidate_label = _label_value(candidate)
+            if candidate_label and candidate_label not in raw_by_label:
+                raw_by_label[candidate_label] = _plain_scalar(candidate)
+        text = _label_value(value)
+        if text not in raw_by_label:
+            choices = list(raw_by_label)
+            shown = ", ".join(choices[:8]) + ("…" if len(choices) > 8 else "")
+            raise MLDataError(f"'{label}' must be one of: {shown}.")
+        record[name] = raw_by_label[text]
+
+    # Preserve column dtypes seen during training: float64 for numeric features
+    # and object for categorical features. This matters for an all-blank column.
+    row = pd.DataFrame(
+        {
+            meta["name"]: pd.Series(
+                [record[meta["name"]]],
+                dtype="float64" if meta.get("kind") == "numeric" else "object",
+            )
+            for meta in features
+        }
+    )
+
+    base = {"task": task, "missing_inputs": missing, "outside_training_range": outside_range}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            raw_prediction = np.asarray(pipeline.predict(row)).reshape(-1)
+    except Exception as exc:  # defensive: a valid but unusual record can still upset a model
+        logger.warning("Saved model could not make a prediction: %s", exc)
+        raise MLDataError(
+            "The saved model could not produce a prediction for these values. Check the inputs and try again."
+        ) from exc
+    if raw_prediction.size == 0:
+        raise MLDataError("The saved model returned no prediction.")
+
+    if task == "classification":
+        try:
+            class_index = int(raw_prediction[0])
+        except (TypeError, ValueError, OverflowError):
+            raise MLDataError("The saved model returned an unrecognised prediction.") from None
+        if not 0 <= class_index < len(classes):
+            raise MLDataError("The saved model returned an unrecognised class.")
+        predicted = classes[class_index]
+        probabilities: list[dict[str, Any]] = []
+        if hasattr(pipeline, "predict_proba"):
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    raw_proba = np.asarray(pipeline.predict_proba(row)).reshape(1, -1)[0]
+            except Exception as exc:
+                logger.warning("Saved model probabilities could not be computed: %s", exc)
+                raw_proba = np.asarray([])
+            if raw_proba.size == len(classes):
+                for label, probability in zip(classes, raw_proba):
+                    p = float(probability)
+                    p = min(1.0, max(0.0, p)) if math.isfinite(p) else 0.0
+                    probabilities.append({"label": label, "probability": round(p, 6)})
+                probabilities.sort(key=lambda item: (-item["probability"], item["label"]))
+        by_label = {item["label"]: item["probability"] for item in probabilities}
+        positive = positive_class if positive_class in classes else None
+        result = {
+            **base,
+            "prediction": predicted,
+            "predicted_class": predicted,
+            "predicted_probability": by_label.get(predicted),
+            "probabilities": probabilities,
+            "positive_class": positive,
+            "positive_probability": by_label.get(positive) if positive else None,
+        }
+        return result
+
+    if raw_prediction.dtype == object:
+        try:
+            value = float(raw_prediction[0])
+        except (TypeError, ValueError):
+            raise MLDataError("The saved model returned a non-numeric prediction.") from None
+    else:
+        value = float(raw_prediction[0])
+    if not math.isfinite(value):
+        raise MLDataError(
+            "The saved model returned a non-finite prediction for these values. Try inputs closer to the observed data."
+        )
+    return {
+        **base,
+        "prediction": round(value, 6),
+        "predicted_value": round(value, 6),
+    }

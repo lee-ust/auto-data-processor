@@ -3709,6 +3709,10 @@
     }
 
     const actions = el('div', { class: 'ml-actions' });
+    actions.append(
+      el('button', { type: 'button', class: 'btn btn-teal', onclick: focusMlTry, title: 'Enter feature values and run the saved model' },
+        icon('flask', 18), 'Try the model')
+    );
     const pdfUrl = safeLocalUrl(ml.model_report_url);
     if (ml.model_report_available && pdfUrl) {
       actions.append(el('a', { class: 'btn btn-ink', href: pdfUrl, download: '', title: 'Download the model report PDF' },
@@ -3768,6 +3772,7 @@
       wrap.append(el('p', { class: 'ml-scope' }, icon('info', 14), el('span', { text: scopeText })));
     }
 
+    wrap.append(buildMlTryPanel(report));
     wrap.append(mlChoicePanel(ml, task, isRegression));
     const board = mlLeaderboardPanel(ml, task);
     if (board) wrap.append(board);
@@ -3794,6 +3799,354 @@
 
     wrap.append(mlRetrainDetails(report));
     return wrap;
+  }
+
+  function focusMlTry() {
+    const panel = document.getElementById('ml-try');
+    if (!panel) return;
+    const details = panel.querySelector('.ml-try-details');
+    if (details) details.open = true;
+    else panel.dataset.openRequested = '1';
+    panel.scrollIntoView({ behavior: motionOK() ? 'smooth' : 'auto', block: 'start' });
+    const first = panel.querySelector('.ml-try-input');
+    if (first) {
+      try { first.focus({ preventScroll: true }); } catch (e) { /* older browsers */ }
+    }
+  }
+
+  function mlTryNumberText(value) {
+    if (!isTrueNumber(value)) return '';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '';
+    if (n === 0) return '0';
+    const abs = Math.abs(n);
+    if (abs >= 1e15 || abs < 0.000001) return String(n);
+    return String(Number(n.toFixed(6)));
+  }
+
+  function mlTryFact(label, value) {
+    return el('div', { class: 'ml-try-fact' },
+      el('span', { class: 'ml-try-fact-k', text: label }),
+      el('span', { class: 'ml-try-fact-v', text: value })
+    );
+  }
+
+  function buildMlTryPanel(report) {
+    const root = el('section', { class: 'ml-try', id: 'ml-try', 'aria-labelledby': 'ml-try-title' });
+    root.append(
+      el('div', { class: 'ml-try-head' },
+        el('div', { class: 'ml-try-heading' },
+          el('p', { class: 'mini-label', text: 'TRY A PREDICTION' }),
+          el('h3', { class: 'ml-panel-title', id: 'ml-try-title', text: 'Try the model' }),
+          el('p', { class: 'ml-panel-sub', text: 'Edit the feature values for a hypothetical record, then run the saved model to see its prediction.' })
+        ),
+        el('span', { class: 'ml-try-local' }, icon('lock', 13), el('span', { text: 'Runs locally · not saved' }))
+      )
+    );
+    const body = el('div', { class: 'ml-try-body', 'aria-busy': 'true' });
+    root.append(body);
+
+    const token = state.routeToken;
+    const url = '/api/reports/' + encodeURIComponent(report.id) + '/model/inputs';
+    let loadSeq = 0;
+
+    function fail(message, retry) {
+      body.removeAttribute('aria-busy');
+      clear(body);
+      const box = el('div', { class: 'ml-status ml-status-error', role: 'alert' },
+        icon('alert', 15), el('span', { text: message }));
+      if (retry) {
+        box.append(el('button', { type: 'button', class: 'text-btn', onclick: retry }, icon('refresh', 14), 'Try again'));
+      }
+      body.append(box);
+    }
+
+    function load() {
+      loadSeq += 1;
+      const seq = loadSeq;
+      body.setAttribute('aria-busy', 'true');
+      clear(body);
+      body.append(el('div', { class: 'ml-loading' },
+        el('span', { class: 'ml-spinner', 'aria-hidden': 'true' }),
+        el('span', { text: 'Preparing the input form…' })
+      ));
+      fetchJson(url).then((options) => {
+        if (!root.isConnected || seq !== loadSeq || token !== state.routeToken) return;
+        const fields = arr(obj(options).features).filter((field) => field && typeof field === 'object'
+          && nonEmpty(field.name) && (field.kind === 'numeric' || field.kind === 'categorical'));
+        if (!fields.length) {
+          fail("Lumen couldn't prepare any inputs for this model. Retrain it and try again.", load);
+          return;
+        }
+        renderMlTryForm(body, options, fields, report.id);
+      }).catch((err) => {
+        if (!root.isConnected || seq !== loadSeq || token !== state.routeToken) return;
+        fail((err && err.message) || "The model inputs couldn't be prepared.", load);
+      });
+    }
+
+    load();
+    return root;
+  }
+
+  function renderMlTryForm(body, options, fields, reportId) {
+    body.removeAttribute('aria-busy');
+    clear(body);
+    const schema = obj(options);
+    const targetLabel = nonEmpty(schema.target_label) ? schema.target_label
+      : (nonEmpty(schema.target) ? schema.target : 'the target');
+    const model = obj(schema.model);
+    const modelName = nonEmpty(model.name) ? str(model.name) : 'the saved model';
+    const panel = body.closest ? body.closest('#ml-try') : null;
+    const openRequested = Boolean(panel && panel.dataset.openRequested === '1');
+    if (openRequested && panel) delete panel.dataset.openRequested;
+
+    const form = el('form', { class: 'ml-try-form', novalidate: true, autocomplete: 'off', 'aria-describedby': 'ml-try-note' });
+    const grid = el('div', { class: 'ml-try-grid' });
+    const models = [];
+    fields.forEach((field, index) => {
+      const id = 'ml-try-field-' + index;
+      const name = str(field.name);
+      const fieldLabel = nonEmpty(field.label) ? str(field.label) : name;
+      let control;
+      let defaultValue = '';
+      if (field.kind === 'numeric') {
+        defaultValue = mlTryNumberText(field.default);
+        control = el('input', {
+          type: 'text', id, name, class: 'text-input ml-try-input', inputmode: 'decimal',
+          autocomplete: 'off', spellcheck: 'false', maxlength: '80', value: defaultValue,
+          placeholder: 'Leave blank to impute', 'data-ml-try-field': name,
+        });
+      } else {
+        control = el('select', {
+          class: 'ml-select ml-try-input', id, name, 'data-ml-try-field': name,
+        }, el('option', { value: '', text: 'Leave blank (impute)' }));
+        const wanted = field.default === null || field.default === undefined ? '' : str(field.default);
+        let found = false;
+        for (const option of arr(field.options)) {
+          const optionLabel = typeof option === 'string' ? option : str(obj(option).label);
+          if (!optionLabel) continue;
+          control.append(el('option', { value: optionLabel, text: optionLabel }));
+          if (optionLabel === wanted) found = true;
+        }
+        control.value = found ? wanted : '';
+        defaultValue = control.value;
+      }
+      models.push({ name, label: fieldLabel, control, defaultValue });
+      grid.append(el('div', { class: 'ml-try-field' },
+        el('label', { class: 'field-label', for: id, text: fieldLabel }),
+        control
+      ));
+    });
+
+    const note = el('p', { class: 'ml-try-form-note', id: 'ml-try-note', text: 'Defaults are medians and most common levels from the data. Leave a field blank and the model applies its learned imputation.' });
+    const labelSpan = el('span', { text: 'Predict' });
+    const predictBtn = el('button', { type: 'submit', class: 'btn btn-ink' }, icon('spark', 17), labelSpan);
+    const resetBtn = el('button', { type: 'button', class: 'btn btn-ghost btn-sm' }, icon('refresh', 15), 'Reset to typical values');
+    const actions = el('div', { class: 'ml-try-actions' }, predictBtn, resetBtn);
+    const errorHost = el('div', { class: 'ml-try-errors' });
+    const resultHost = el('div', { class: 'ml-try-result-host', role: 'region', 'aria-live': 'polite', 'aria-label': 'Prediction result' });
+    const live = el('p', { class: 'visually-hidden', role: 'status', 'aria-live': 'polite' });
+
+    form.append(
+      el('p', { class: 'ml-try-lead', text: 'Using ' + modelName + ' to predict ' + targetLabel + ' from the feature values below.' }),
+      note, grid, actions, errorHost, resultHost, live
+    );
+    const details = el('details', { class: 'ml-try-details', open: openRequested || fields.length <= 12 ? true : null });
+    details.append(
+      el('summary', { class: 'ml-try-summary' },
+        el('span', { class: 'ml-try-summary-main' }, icon('spark', 15), el('span', { text: 'Feature inputs' })),
+        el('span', { class: 'ml-try-summary-hint', text: fields.length + ' ' + plural(fields.length, 'field') + ' · defaults pre-filled' }),
+        icon('chevronDown', 16, 'pd-chevron')
+      ),
+      form
+    );
+    body.append(details);
+
+    let busy = false;
+    let controller = null;
+    let requestSeq = 0;
+    const firstInput = models.length ? models[0].control : null;
+    if (openRequested && firstInput) {
+      requestAnimationFrame(() => {
+        if (!form.isConnected) return;
+        try { firstInput.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+      });
+    }
+
+    function setBusy(next) {
+      busy = next;
+      predictBtn.disabled = next;
+      resetBtn.disabled = next;
+      labelSpan.textContent = next ? 'Predicting…' : 'Predict';
+    }
+
+    function showError(message) {
+      clear(errorHost);
+      errorHost.append(el('div', { class: 'ml-status ml-status-error', role: 'alert' },
+        icon('alert', 15), el('span', { text: message })));
+    }
+
+    async function runPrediction() {
+      if (busy) return;
+      requestSeq += 1;
+      const seq = requestSeq;
+      if (controller) {
+        try { controller.abort(); } catch (e) { /* ignore */ }
+      }
+      controller = new AbortController();
+      clear(errorHost);
+      clear(resultHost);
+      resultHost.setAttribute('aria-busy', 'true');
+      resultHost.append(el('div', { class: 'ml-loading' },
+        el('span', { class: 'ml-spinner', 'aria-hidden': 'true' }),
+        el('span', { text: 'Running the saved model…' })
+      ));
+      setBusy(true);
+      live.textContent = 'Running the saved model.';
+      const values = {};
+      for (const item of models) values[item.name] = String(item.control.value).trim();
+      try {
+        const payload = await fetchJson('/api/reports/' + encodeURIComponent(reportId) + '/model/predict', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ values }),
+        }, controller.signal);
+        if (!form.isConnected || seq !== requestSeq) return;
+        clear(resultHost);
+        renderMlTryResult(resultHost, schema, payload);
+        live.textContent = 'Prediction ready.';
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        if (!form.isConnected || seq !== requestSeq) return;
+        clear(resultHost);
+        showError((err && err.message) || "The model couldn't produce a prediction. Try again.");
+        live.textContent = 'The prediction could not be completed.';
+      } finally {
+        if (seq === requestSeq) {
+          if (form.isConnected) {
+            resultHost.removeAttribute('aria-busy');
+            setBusy(false);
+          }
+          controller = null;
+        }
+      }
+    }
+
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (!busy) runPrediction();
+    });
+
+    resetBtn.addEventListener('click', () => {
+      if (busy) return;
+      requestSeq += 1;
+      for (const item of models) item.control.value = item.defaultValue;
+      clear(errorHost);
+      clear(resultHost);
+      resultHost.removeAttribute('aria-busy');
+      resultHost.removeAttribute('tabindex');
+      live.textContent = 'Fields reset to typical values.';
+      if (firstInput) {
+        try { firstInput.focus(); } catch (e) { /* ignore */ }
+      }
+    });
+  }
+
+  function renderMlTryResult(host, schema, result) {
+    const data = obj(result);
+    const task = str(data.task || schema.task).toLowerCase() === 'regression' ? 'regression' : 'classification';
+    const targetLabel = nonEmpty(data.target_label) ? str(data.target_label)
+      : (nonEmpty(schema.target_label) ? str(schema.target_label)
+        : (nonEmpty(data.target) ? str(data.target) : 'the target'));
+    const box = el('div', { class: 'ml-try-result' });
+    const primary = el('div', { class: 'ml-try-result-primary' });
+    const side = el('div', { class: 'ml-try-result-side' });
+    let hasSide = false;
+
+    if (task === 'regression') {
+      primary.append(
+        el('p', { class: 'mini-label', text: 'PREDICTION' }),
+        el('p', { class: 'ml-try-prediction', text: num(data.prediction, 2) }),
+        el('p', { class: 'ml-try-prediction-note', text: 'Predicted value for ' + targetLabel + '.' })
+      );
+      const summary = obj(schema.target_summary);
+      const facts = [];
+      if (isTrueNumber(summary.min) && isTrueNumber(summary.max)) {
+        facts.push(mlTryFact('Observed range', num(summary.min, 2) + ' – ' + num(summary.max, 2)));
+      }
+      if (isTrueNumber(summary.median)) facts.push(mlTryFact('Observed median', num(summary.median, 2)));
+      if (isTrueNumber(summary.n)) facts.push(mlTryFact('Eligible records', int(summary.n)));
+      if (facts.length) {
+        side.append(el('div', { class: 'ml-try-facts' }, facts));
+        hasSide = true;
+      }
+    } else {
+      const rawPrediction = data.predicted_class !== undefined && data.predicted_class !== null
+        ? data.predicted_class : data.prediction;
+      const predicted = rawPrediction === undefined || rawPrediction === null || rawPrediction === ''
+        ? '—' : String(rawPrediction);
+      const predProb = isTrueNumber(data.predicted_probability) ? Number(data.predicted_probability) : null;
+      let note = 'Model prediction for ' + targetLabel;
+      note += predProb === null ? '.' : ' · ' + fixedNum(predProb * 100, 1) + '% probability for this class.';
+      primary.append(
+        el('p', { class: 'mini-label', text: 'PREDICTED CLASS' }),
+        el('p', { class: 'ml-try-prediction', text: predicted }),
+        el('p', { class: 'ml-try-prediction-note', text: note })
+      );
+      const probabilities = arr(data.probabilities).filter((item) => item && typeof item === 'object' && isTrueNumber(item.probability));
+      if (probabilities.length) {
+        const positive = nonEmpty(data.positive_class) ? str(data.positive_class)
+          : (nonEmpty(schema.positive_class) ? str(schema.positive_class) : '');
+        const list = el('div', { class: 'ml-try-probs', role: 'list', 'aria-label': 'Class probabilities' });
+        for (const item of probabilities) {
+          const label = str(item.label, '—');
+          const probability = Math.min(1, Math.max(0, Number(item.probability)));
+          const labelNode = el('span', { class: 'ml-try-prob-label' }, el('span', { text: label }));
+          if (positive && label === positive) labelNode.append(el('span', { class: 'ml-try-pos-tag', text: 'positive' }));
+          list.append(el('div', { class: 'ml-try-prob' + (label === predicted ? ' is-predicted' : ''), role: 'listitem' },
+            el('div', { class: 'ml-try-prob-top' },
+              labelNode,
+              el('span', { class: 'ml-try-prob-val', text: fixedNum(probability * 100, 1) + '%' })
+            ),
+            el('div', { class: 'ml-try-prob-track', 'aria-hidden': 'true' },
+              el('span', { class: 'ml-try-prob-fill', style: { width: (probability * 100).toFixed(2) + '%' } })
+            )
+          ));
+        }
+        side.append(
+          el('p', { class: 'ml-try-side-title', text: 'Class probabilities' }),
+          list
+        );
+        hasSide = true;
+      } else {
+        primary.append(el('p', { class: 'ml-try-prediction-note', text: 'This model does not expose class probabilities.' }));
+      }
+    }
+
+    box.append(el('div', { class: 'ml-try-result-main' + (hasSide ? '' : ' is-single') }, primary, hasSide ? side : null));
+    const warnings = arr(data.warnings).filter((warning) => nonEmpty(str(warning)));
+    if (warnings.length) {
+      box.append(el('div', { class: 'ml-try-notes', role: 'note' },
+        warnings.map((warning) => el('p', {}, icon('info', 14), el('span', { text: str(warning) })))
+      ));
+    }
+    box.append(el('p', { class: 'ml-try-caveat' },
+      icon('info', 14),
+      el('span', { text: task === 'regression'
+        ? 'A point estimate, not a prediction interval — actual outcomes will vary.'
+        : 'A model estimate, not a guarantee of the outcome.' })
+    ));
+    host.append(box);
+    requestAnimationFrame(() => {
+      if (!host.isConnected) return;
+      host.setAttribute('tabindex', '-1');
+      const rect = host.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > window.innerHeight - 140) {
+        host.scrollIntoView({ behavior: motionOK() ? 'smooth' : 'auto', block: 'nearest' });
+      }
+      try { host.focus({ preventScroll: true }); } catch (e) { /* ignore */ }
+    });
   }
 
   function buildModelSection(report) {
@@ -4162,7 +4515,7 @@
     defs.push({
       id: 'sec-model', label: 'Model', eyebrow: 'PREDICTIVE MODELLING', title: 'Predictive modelling',
       lede: mlIsTrained(ml)
-        ? 'How Lumen chose, tested and explained a predictive model for this table.'
+        ? 'How Lumen chose, tested and explained a predictive model — and how you can try it on your own inputs.'
         : 'Optional — train a predictive model on this report’s cleaned data without starting over.',
       content: buildModelSection(report),
     });

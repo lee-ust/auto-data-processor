@@ -1,10 +1,10 @@
 # Lumen — from spreadsheet to statistical clarity
 
-Lumen is a local, AI-assisted data-analysis tool. Upload a CSV or Excel table and a small local model plans the analysis; a deterministic Python engine then cleans the data, selects sensible comparisons, checks assumptions, runs the tests, draws the charts, and composes a polished web report and typeset PDF. Optionally, choose a target column and let Lumen train and compare common tabular **classification** or **regression** models, then generate a model performance report with accuracy/AUC, leaderboards, ROC curves and diagnostics.
+Lumen is a local, AI-assisted data-analysis tool. Upload a CSV or Excel table and a small local model plans the analysis; a deterministic Python engine then cleans the data, selects sensible comparisons, checks assumptions, runs the tests, draws the charts, and composes a polished web report and typeset PDF. Optionally, choose a target column and let Lumen train and compare common tabular **classification** or **regression** models, then generate a model performance report with accuracy/AUC, leaderboards, ROC curves and diagnostics. Every trained model can then be tried in the report's interactive predictor with your own feature values.
 
 ![Lumen home page](docs/screenshots/home-top.png)
 
-Nothing is sent to a cloud. The language model runs through your local Ollama instance, and every number in the report is computed by SciPy/NumPy — never written by the model.
+Nothing is sent to a cloud. The language model runs through your local Ollama instance, and every number in the report is computed by SciPy/NumPy/scikit-learn — never written by the model.
 
 ## Highlights
 
@@ -14,7 +14,7 @@ Nothing is sent to a cloud. The language model runs through your local Ollama in
 - **A proper report, not a data dump**: executive summary with headline finding, AI plan and cleaning log, findings, test cards, interactive figures, numeric/categorical/date tables, data dictionary, limitations and next steps.
 - **A designed PDF** with a cover, consistent typography, figures, tables and pagination.
 - **A polished responsive web UI** with drag-and-drop upload, sample datasets, loading stages, recent reports, figure lightbox, and one-click PDF download.
-- **Optional predictive modelling on tabular data**: after loading a file (or later from any report), pick a target and let the local model identify the task and select a diverse shortlist of 5–8 common classifiers or regressors. Lumen compares them with proper preprocessing and cross-validation, picks the winner, evaluates it once on a held-out test set, and produces a model performance section plus a standalone **Model Performance Report PDF**, ROC/AUC and other charts, and a downloadable joblib pipeline.
+- **Optional predictive modelling on tabular data**: after loading a file (or later from any report), pick a target and let the local model identify the task and select a diverse shortlist of 5–8 common classifiers or regressors. Lumen compares them with proper preprocessing and cross-validation, picks the winner, evaluates it once on a held-out test set, and produces a model performance section plus a standalone **Model Performance Report PDF**, ROC/AUC and other charts, and a downloadable joblib pipeline. A **Try the model** panel then runs that saved pipeline on a hypothetical record you enter and shows the predicted class with its probabilities, or the estimated numeric value.
 
 ## Quick start
 
@@ -69,13 +69,13 @@ The report is organised into:
 3. **Findings** — cards for tests that survived FDR correction.
 4. **Figures** — chart cards with captions and a click-to-zoom lightbox.
 5. **Statistical tests** — one card per test with summary, test statistic, p-value, FDR q-value, effect size, assumption checks, sensitivity analysis, post-hoc comparisons and the model's rationale.
-6. **Model** — when a predictive model was trained: task/target/best model, four headline metrics, how the winner was chosen, leaderboard, ROC (or predicted-vs-actual) and other figures, class-level results, model notes, and downloads for the standalone model report and joblib artifact. On a report without a model, this section offers a **Train predictive model** form so you can add one later without re-uploading the file.
+6. **Model** — when a predictive model was trained: task/target/best model, four headline metrics, a **Try the model** panel for entering feature values and seeing a prediction, how the winner was chosen, leaderboard, ROC (or predicted-vs-actual) and other figures, class-level results, model notes, and downloads for the standalone model report and joblib artifact. On a report without a model, this section offers a **Train predictive model** form so you can add one later without re-uploading the file.
 7. **Data & descriptives** — numeric, categorical and date summaries plus a full data dictionary.
 8. **Method & limitations** — caveats and suggested next steps.
 
 More views: [plan details](docs/screenshots/report-plan-details.png) · [findings](docs/screenshots/report-findings.png) · [figures](docs/screenshots/report-figures.png) · [tests](docs/screenshots/report-tests.png) · [descriptives](docs/screenshots/report-data.png) · [method](docs/screenshots/report-method.png) · [Iris XLSX report](docs/screenshots/iris-top.png) · [mobile report](docs/screenshots/report-mobile-top.png).
 
-Predictive-modelling views: [home model setup](docs/screenshots/home-ml-setup.png) · [classification model report](docs/screenshots/report-model-classification.png) · [model figures](docs/screenshots/report-model-charts.png) · [regression model report](docs/screenshots/report-model-regression.png) · [add a model to an existing report](docs/screenshots/report-model-add.png).
+Predictive-modelling views: [home model setup](docs/screenshots/home-ml-setup.png) · [classification model report](docs/screenshots/report-model-classification.png) · [try a classification model](docs/screenshots/report-model-try.png) · [try a regression model](docs/screenshots/report-model-try-regression.png) · [model figures](docs/screenshots/report-model-charts.png) · [regression model report](docs/screenshots/report-model-regression.png) · [add a model to an existing report](docs/screenshots/report-model-add.png).
 
 ### PDF
 
@@ -238,9 +238,26 @@ That is 12 classifiers and 13 regressors across 17 distinct algorithm identifier
 7. **Interpretation** — permutation importance is computed on the held-out test set (top 10 shown; original feature names; primary scoring metric), alongside deterministic caveats about causal inference, single-split variance and external validation.
 8. **Artifacts** — the winning pipeline and metadata are saved as `models/best_model.joblib`; charts as `charts/ml_*.png`; the standalone `model_report.pdf` and the main-with-model-section `report.pdf` are generated. A report created without ML can gain (or replace) its model later through `POST /api/reports/{id}/model`, which reconstructs the cleaned table from the stored source and cleaning flags.
 
+### Trying a trained model
+
+Every report with a trained model has a **Try the model** panel in its Model section, and the model summary has a matching button. The panel runs the saved pipeline on one hypothetical record — it does not retrain or change the model.
+
+![Try the model with a classification prediction](docs/screenshots/report-model-try.png)
+
+- Numeric features appear as editable fields and categorical features as selectors limited to levels seen in the modelling table. Defaults are the median and most common level in the eligible data.
+- Models with 12 or fewer features show the inputs expanded; wider tables tuck them into a **Feature inputs** expander. The **Try the model** button in the summary opens the form, scrolls to it and focuses the first field.
+- Leave any field blank to let the pipeline's learned imputation fill it; the result lists which fields were imputed. Numeric values outside the observed range are accepted but flagged as extrapolation.
+- **Classification** returns the predicted class and, when the pipeline exposes probabilities, the full class-probability distribution. For binary tasks the chosen positive class is marked. **Regression** returns a point estimate plus the observed target range, median and eligible-record count.
+- Inputs go only to the local service, are not written into the report and are not used to tune or retrain the model. Invalid numbers or category levels return a clear error and leave the report unchanged.
+- The output is a model estimate, not a cause, guarantee, prediction interval or per-record explanation. Global permutation importance remains available in the model figures and details.
+
+Trying a regression model shows a numeric estimate and the context of the target values:
+
+![Try the model with a regression prediction](docs/screenshots/report-model-try-regression.png)
+
 ### What the model performance report contains
 
-- **Web Model section / main PDF section**: best model and family, task, target, positive class, task/shortlist sources, local planner latency, headline + summary, four metric cards, selection methodology, leaderboard, caveats, model notes, excluded predictors, model figures, and download actions.
+- **Web Model section / main PDF section**: best model and family, task, target, positive class, task/shortlist sources, local planner latency, headline + summary, four metric cards, an interactive **Try the model** panel (web only), selection methodology, leaderboard, caveats, model notes, excluded predictors, model figures, and download actions.
 - **Standalone Model Performance Report PDF**: navy cover with target/task/best model and headline metrics, model-at-a-glance, approach and leaderboard, all diagnostic figures, interpretation/caveats, feature importance, excluded columns, and a model card.
 - **Figures**: model comparison (CV mean ± SD with held-out test score as diamonds); ROC curves (binary or one-vs-rest with per-class AUC) and confusion matrix for classification; predicted-vs-actual and residuals for regression; permutation-importance chart in both tasks.
 - **Downloads**: standalone model report PDF (`/api/reports/{id}/model-report.pdf`) and the fitted joblib pipeline (`/api/reports/{id}/model.joblib`). Only load a joblib/pickle artifact from a trusted source.
@@ -285,6 +302,8 @@ The FastAPI app is self-documenting via the code in [`app/main.py`](app/main.py)
 | GET | `/api/reports/{id}` | Full report JSON |
 | POST | `/api/reports/{id}/model` | Train/replace a model: JSON `{target, task?, positive_class?}` → updated report JSON |
 | GET | `/api/reports/{id}/ml-options` | Target/task options for an existing report (also needed for older reports) |
+| GET | `/api/reports/{id}/model/inputs` | Feature schema for trying the model: fields, defaults, options and target context |
+| POST | `/api/reports/{id}/model/predict` | Predict from one record: JSON `{values: {feature: value, ...}}` → class/probabilities or numeric value, warnings |
 | GET | `/api/reports/{id}/model-report.pdf` | Download the standalone Model Performance Report PDF |
 | GET | `/api/reports/{id}/model.joblib` | Download the fitted pipeline + metadata |
 | DELETE | `/api/reports/{id}` | Remove a local report folder |
@@ -317,6 +336,24 @@ curl.exe -X POST http://127.0.0.1:8000/api/reports/REPLACE_WITH_REPORT_ID/model 
   -d "{\"target\":\"systolic_bp\",\"task\":\"auto\"}"
 ```
 
+Try a saved model through the API. The inputs endpoint supplies the exact field names, kinds and defaults; missing feature keys are treated as blank and imputed by the pipeline.
+
+```python
+import requests
+
+base = "http://127.0.0.1:8000"
+report_id = "REPLACE_WITH_REPORT_ID"
+schema = requests.get(f"{base}/api/reports/{report_id}/model/inputs").json()
+values = {field["name"]: field.get("default") for field in schema["features"]}
+result = requests.post(
+    f"{base}/api/reports/{report_id}/model/predict", json={"values": values}
+).json()
+
+print(result["prediction"])
+print(result.get("probabilities"))   # classification only
+print(result["warnings"])            # imputed fields or extrapolation
+```
+
 Errors return `{"detail":"..."}` with 400 (bad/unsupported data or invalid target/task), 404 (missing report/artifact), 413 (over 50 MB), or 422 (malformed request). Uploads are capped at 50 MB and analysis at 250,000 rows (the first 250,000 are used with a warning). For an incompatible task, the detail explains why the target cannot be used that way.
 
 ## Project layout
@@ -335,7 +372,7 @@ auto-data-report/
 │  ├─ ml_charts.py     ROC, confusion, comparison, predicted-vs-actual, residual, importance figures
 │  ├─ ml_pdf.py        standalone Model Performance Report PDF
 │  ├─ samples.py       synthetic bundled datasets
-│  ├─ service.py       end-to-end orchestration, add-model flow, PDF regeneration
+│  ├─ service.py       end-to-end orchestration, add-model flow, try-model predictions, PDF regeneration
 │  ├─ storage.py       filesystem persistence
 │  └─ main.py          FastAPI routes and static serving
 ├─ web/                self-contained HTML/CSS/JS frontend + fonts
@@ -382,14 +419,14 @@ Server port is set in the manual Uvicorn command and in `start_lumen.bat`.
 What was verified on this machine:
 
 - Core pytest suite (`test_core.py`, 7 tests): cleaning, rule fallback, fixed-slot statistical plan validation, legacy plan validation, FDR vs `statsmodels`, Welch p-value vs SciPy, chart-spec coverage, JSON serialisability, full sample reports with PDF parsing, XLSX workbook round-trip/analysis.
-- ML pytest suite (`test_ml.py`, 5 tests): preview/target capabilities, task/manual-override rules, classification training with leaderboard/CV selection/ROC/confusion/importance/artifact, regression training with predicted-vs-actual/residuals/metrics/artifact, PDF report generation, model replacement on an existing report, and clean errors for incompatible targets/tasks. **12 passed in total.**
+- ML pytest suite (`test_ml.py`, 5 tests): preview/target capabilities, task/manual-override rules, classification training with leaderboard/CV selection/ROC/confusion/importance/artifact, regression training with predicted-vs-actual/residuals/metrics/artifact, PDF report generation, model replacement on an existing report, try-model input schemas and predictions for both tasks, imputation/extrapolation warnings, invalid-input errors, and clean errors for incompatible targets/tasks. **12 passed in total.**
 - Live server against the real Qwen3.5 2B model: statistical-only reports, classification at creation (Iris → species), regression at creation (Cardiology → systolic BP) and adding a model after report creation; standalone model reports and main PDFs were generated and parsed. Real showcase metrics are listed above.
 - Real ML report results: Iris Logistic Regression test accuracy 100%, ROC AUC 1.000 on 24 held-out records; Cardiology systolic BP Ridge R² 0.480, RMSE 9.48, MAE 7.57 on 36 held-out records; Cardiology adverse-event Random Forest CV ROC AUC 0.627 vs held-out ROC AUC 0.289 (shown honestly).
-- API checks: health, preview for samples and uploads, ML generation at creation, add-model endpoint, ml-options endpoint, PDF and joblib downloads, report summaries with ML metadata, error cases (bad extension, empty/header-only files, invalid target/task, unknown report), chart delivery, delete/cleanup.
-- Headless Edge review of home (ML setup via file and sample, ML-off and ML-on flows), a no-model report with training form, ML reports (classification and regression), add-model flow, chart lightbox, and 390/360 px layouts with no page-level horizontal overflow. The UI is self-contained: no CDN/JS libraries; fonts are OFL self-hosted files.
+- API checks: health, preview for samples and uploads, ML generation at creation, add-model endpoint, ml-options endpoint, model inputs and predictions for classification and regression, positive-class probabilities, blank-field imputation, extrapolation warnings, invalid numeric/category values, unknown fields, no-model and unknown-report errors, PDF and joblib downloads, report summaries with ML metadata, error cases (bad extension, empty/header-only files, invalid target/task), chart delivery, delete/cleanup.
+- Headless Edge review of home (ML setup via file and sample, ML-off and ML-on flows), a no-model report with training form, ML reports (classification and regression), add-model flow, the **Try the model** panel on classification, regression and binary models (prediction, probability breakdown, blank-field and invalid-input handling, reset, keyboard focus), chart lightbox, and 390/360 px layouts with no page-level horizontal overflow. The UI is self-contained: no CDN/JS libraries; fonts are OFL self-hosted files.
 - PDFs visually reviewed with rendered page images: main report with ML section and standalone Model Performance Report for classification and regression.
 
-Things not covered: real OS drag-and-drop/file-picker automation, Firefox/Safari rendering, network drop mid-analysis, model calibration/threshold optimization, and complex spreadsheet layouts (see limitations).
+Things not covered: real OS drag-and-drop/file-picker automation, Firefox/Safari rendering, network drop mid-analysis, model calibration/threshold optimization, per-record prediction explanations, and complex spreadsheet layouts (see limitations).
 
 ## Rebuilding the environment
 
@@ -407,6 +444,7 @@ ollama pull qwen3.5:2b
 
 - Lumen is an **exploratory** report generator. It does not establish causation, adjust for confounding, handle complex survey designs, repeated measures, paired data, survival/time-series models, or pre-specify hypotheses.
 - **Predictive models** are trained automatically with sensible defaults, not tuned by an expert. Hyperparameters are fixed per algorithm; there is no nested hyperparameter search, probability calibration, decision-threshold optimization, or fairness/bias audit. Metrics from a single random split are noisy, especially for small or imbalanced targets. Use the Model Performance Report as an internal baseline and validate on independent data before deployment.
+- **Try the model** is a what-if point calculator for one record. It does not produce prediction intervals, per-record explanations or counterfactual advice, and its probabilities are only as trustworthy as the saved pipeline's validation. Numeric inputs outside the observed range are allowed with a warning rather than blocked; treat those predictions as extrapolations.
 - The ML workflow selects the winner by cross-validation only, but held-out test metrics are also displayed for every candidate in the leaderboard for transparency. Do not pick a different model solely because it happens to look better on the test column; that would make the test set part of selection.
 - The ML feature excludes identifiers, constants, ≥50%-missing fields, date/time fields, free text and >30-level categorical predictors. It does not automatically detect target leakage: remove any feature that would not be known at prediction time (for example, a treatment or follow-up field recorded after the outcome). 
 - ML limits: at least 30 rows; up to 12 target classes with at least 3 examples per class; up to 8,000 rows modelled (a representative sample is drawn above this); SVC/SVR/MLP are skipped above 6,000 rows; 5–8 algorithms are compared per run. Date feature engineering, text modelling, image data, survival/ordinal regression, and multi-label classification are out of scope.
@@ -422,6 +460,7 @@ ollama pull qwen3.5:2b
 ## Privacy & local data
 
 - Uploaded files, charts, report JSON, PDFs, the optional fitted model (`models/best_model.joblib`) and model reports are written only under `data/reports/<id>/` on this machine.
+- Values entered in **Try the model** are sent only to the local service to produce that one prediction; they are not saved in the report, model artifact or application logs.
 - The only network call in the application is to your configured local Ollama endpoint; the frontend loads no remote fonts, scripts or analytics, and makes no outbound requests.
 - The model receives a summary profile, not raw rows. (For very small tables, a few example values can appear in the profile's categorical samples; raw rows are never sent anywhere off the machine.)
 - Deleting a report through the UI removes its local folder. The app never sends data to an external service.

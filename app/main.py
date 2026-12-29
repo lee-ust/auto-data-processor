@@ -32,7 +32,9 @@ from .service import (
     build_report,
     build_sample_report,
     get_ml_options,
+    get_model_inputs,
     normalize_ml_config,
+    predict_with_model,
     preview_from_bytes,
     preview_sample,
 )
@@ -64,6 +66,10 @@ class ModelRequest(BaseModel):
     target: str
     task: str = "auto"
     positive_class: str | None = None
+
+
+class PredictionRequest(BaseModel):
+    values: dict[str, str | int | float | bool | None]
 
 
 _SAFE_DOWNLOAD_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -311,6 +317,16 @@ async def train_report_model(report_id: str, body: ModelRequest):
         (report.get("ml") or {}).get("best_model", {}).get("name"),
     )
     return report
+
+
+@app.get("/api/reports/{report_id}/model/inputs")
+async def report_model_inputs(report_id: str):
+    return await run_in_threadpool(get_model_inputs, report_id)
+
+
+@app.post("/api/reports/{report_id}/model/predict")
+async def predict_report_model(report_id: str, body: PredictionRequest):
+    return await run_in_threadpool(predict_with_model, report_id, body.values)
 
 
 @app.delete("/api/reports/{report_id}")

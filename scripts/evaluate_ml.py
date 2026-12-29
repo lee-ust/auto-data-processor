@@ -15,7 +15,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app.service import build_sample_report  # noqa: E402
+from app.service import (  # noqa: E402
+    build_sample_report,
+    get_model_inputs,
+    predict_with_model,
+)
 from app.storage import delete_report, report_dir  # noqa: E402
 
 
@@ -62,6 +66,17 @@ def main() -> int:
                 "| model_report:", ml.get("model_report_available"),
                 "| model_file_bytes:", (ml.get("model_file") or {}).get("size_bytes"),
             )
+            try_inputs = get_model_inputs(report["id"])
+            try_values = {field["name"]: field.get("default") for field in try_inputs.get("features") or []}
+            try_prediction = predict_with_model(report["id"], try_values)
+            print(
+                "try:", try_inputs.get("task"),
+                "| prediction:", try_prediction.get("prediction"),
+                "| predicted_probability:", try_prediction.get("predicted_probability"),
+                "| warnings:", try_prediction.get("warnings"),
+            )
+            if try_prediction.get("prediction") is None:
+                failed = True
             if not report.get("pdf_available") or not ml.get("model_report_available"):
                 failed = True
         finally:

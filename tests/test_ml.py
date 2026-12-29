@@ -264,6 +264,41 @@ def test_model_report_pdfs_and_add_model_flow(monkeypatch, tmp_path):
         assert summary["has_ml"] is True and summary["ml_task"] == "classification"
         assert summary["ml_best_model"] and summary["ml_target"] == "segment"
 
+        # Try-the-model interface: field schema, valid prediction, and clear validation errors.
+        inputs = service.get_model_inputs(report["id"])
+        assert inputs["task"] == "classification" and inputs["target"] == "segment"
+        by_name = {field["name"]: field for field in inputs["features"]}
+        assert set(by_name) == {"x1", "x2", "category", "sale_price"}
+        assert by_name["x1"]["kind"] == "numeric"
+        # The synthetic x1/x2 values are standard-normal, so their min/max straddle zero.
+        assert by_name["x1"]["min"] < 0 < by_name["x1"]["max"]
+        assert by_name["category"]["kind"] == "categorical"
+        assert {option["label"] for option in by_name["category"]["options"]} == {"North", "South", "West"}
+        assert by_name["category"]["default"] in {"North", "South", "West"}
+        values = {field["name"]: field["default"] for field in inputs["features"]}
+        prediction = service.predict_with_model(report["id"], values)
+        assert prediction["task"] == "classification"
+        assert prediction["prediction"] in {"Low", "Mid", "High"}
+        assert prediction["predicted_class"] == prediction["prediction"]
+        probabilities = prediction["probabilities"]
+        assert len(probabilities) == 3
+        assert abs(sum(item["probability"] for item in probabilities) - 1) < 0.01
+        assert probabilities == sorted(probabilities, key=lambda item: -item["probability"])
+        assert prediction["predicted_probability"] == max(item["probability"] for item in probabilities)
+        assert prediction["warnings"] == []
+
+        blank = service.predict_with_model(report["id"], {**values, "x1": ""})
+        assert any("learned defaults" in warning and "X1" in warning for warning in blank["warnings"])
+        extrapolated = service.predict_with_model(report["id"], {**values, "x1": by_name["x1"]["max"] + 10})
+        assert any("outside the range" in warning and "X1" in warning for warning in extrapolated["warnings"])
+        with pytest.raises(MLDataError):
+            service.predict_with_model(report["id"], {**values, "category": "Atlantis"})
+        with pytest.raises(MLDataError):
+            service.predict_with_model(report["id"], {**values, "x1": "not a number"})
+        with pytest.raises(MLDataError):
+            service.predict_with_model(report["id"], {**values, "habitat": "North"})
+        assert report["ml"]["model_report_available"] is True
+
         # Add/replace with a regression model through the existing-report endpoint path.
         monkeypatch.setattr(ml_planner, "plan_ml_workflow", _fake_ml_plan("regression", REG_MODELS))
         updated = service.add_model_to_report(report["id"], target="sale_price", task="auto")
@@ -276,6 +311,16 @@ def test_model_report_pdfs_and_add_model_flow(monkeypatch, tmp_path):
         assert updated["ml"]["charts"] and all((directory / "charts" / c["file"]).exists() for c in updated["ml"]["charts"])
         # Stale classification-only charts are removed when the task changes.
         assert not (directory / "charts" / "ml_2_roc.png").exists()
+
+        reg_inputs = service.get_model_inputs(report["id"])
+        assert reg_inputs["task"] == "regression" and reg_inputs["target"] == "sale_price"
+        assert reg_inputs["target_summary"]["n"] == len(df)
+        reg_values = {field["name"]: field["default"] for field in reg_inputs["features"]}
+        reg_prediction = service.predict_with_model(report["id"], reg_values)
+        assert reg_prediction["task"] == "regression"
+        assert isinstance(reg_prediction["prediction"], float)
+        assert reg_prediction["predicted_value"] == reg_prediction["prediction"]
+        assert "probabilities" not in reg_prediction
 
         # Incompatible manual task returns a ready-to-display MLDataError.
         with pytest.raises(MLDataError):
