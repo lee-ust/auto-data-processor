@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#F7F3EC">
+  <title>Lumen — Automated statistical reports</title>
+  <meta name="description" content="Lumen turns CSV and Excel tables into rigorous, readable statistical reports. A local AI plans the analysis; assumption-aware tests, figures, and a PDF are composed entirely on your machine.">
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="/static/fonts/fraunces-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/static/fonts/manrope-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header id="topbar" class="topbar"></header>
+
+  <main id="main" tabindex="-1">
+    <div class="boot" role="status" aria-live="polite">
+      <span class="boot-mark" aria-hidden="true">
+        <svg viewBox="0 0 36 36" width="44" height="44" fill="none">
+          <g stroke="#E26449" stroke-width="2.7" stroke-linecap="round">
+            <path d="M18 6.8V3.5M18 29.2v3.3M6.8 18H3.5M29.2 18h3.3M10.2 10.2 7.6 7.6M25.8 25.8l2.6 2.6M10.2 25.8l-2.6 2.6M25.8 10.2l2.6-2.6"/>
+          </g>
+          <circle cx="18" cy="18" r="3.6" fill="#C99534"/>
+        </svg>
+      </span>
+      <span class="boot-text">Preparing your workspace…</span>
+    </div>
+  </main>
+
+  <footer id="site-footer" class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand brand-light" href="#/" data-brand aria-label="Lumen — home">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 36 36" width="34" height="34" fill="none">
+                <g stroke="#E26449" stroke-width="2.7" stroke-linecap="round">
+                  <path d="M18 6.8V3.5M18 29.2v3.3M6.8 18H3.5M29.2 18h3.3M10.2 10.2 7.6 7.6M25.8 25.8l2.6 2.6M10.2 25.8l-2.6 2.6M25.8 10.2l2.6-2.6"/>
+                </g>
+                <circle cx="18" cy="18" r="3.6" fill="#C99534"/>
+              </svg>
+            </span>
+            <span class="brand-word">LUMEN</span>
+          </a>
+          <p class="footer-tagline">Statistical clarity, composed locally. Lumen turns plain tables into reports you can read, defend, and share.</p>
+          <p class="footer-privacy" id="privacy">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10.5" width="16" height="10" rx="2.5"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/><path d="M12 14.5v2.5"/></svg>
+            <span>Your files stay on this machine.</span>
+          </p>
+        </div>
+
+        <nav class="footer-col" aria-label="Explore Lumen">
+          <h2 class="footer-heading">Explore</h2>
+          <ul class="footer-links">
+            <li><a href="#upload" data-scroll="upload" data-home>Start an analysis</a></li>
+            <li><a href="#inside" data-scroll="inside" data-home>What's inside a report</a></li>
+            <li><a href="#method" data-scroll="method" data-home>How it works</a></li>
+            <li><a href="#recent" data-scroll="recent" data-home>Recent reports</a></li>
+          </ul>
+        </nav>
+
+        <div class="footer-col">
+          <h2 class="footer-heading">Privacy</h2>
+          <p>Files are read and analysed by the local Lumen service. Nothing is sent to a cloud. Generated reports, charts, and PDFs stay here until you remove them.</p>
+          <p class="footer-fine">Exploratory analysis only — not a substitute for expert statistical or domain judgement.</p>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>© <span id="footer-year">2026</span> Lumen</span>
+        <span class="footer-motto">Made for careful analysis.</span>
+        <a class="footer-top" href="#upload" data-scroll="upload" data-home>Back to top
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+        </a>
+      </div>
+    </div>
+  </footer>
+
+  <div id="overlay-root"></div>
+  <div id="dialog-root"></div>
+
+  <noscript>
+    <div class="noscript">Lumen needs JavaScript to compose and display reports. Please enable JavaScript and reload this page.</div>
+  </noscript>
+</body>
+</html>

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.tmp/
+data/
+*.log
+*.whl
+pip-wheelhouse/
+docs/screenshots/*.tmp
+
+# Earlier failed nested publish attempt (kept locally, not part of the Lumen source tree)
+auto-data-processor/
