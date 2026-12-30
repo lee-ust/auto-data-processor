@@ -80,7 +80,7 @@ def report_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def list_reports(limit: int = 12) -> list[dict[str, Any]]:
+def list_reports(limit: int | None = 12) -> list[dict[str, Any]]:
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     summaries: list[dict[str, Any]] = []
     for child in REPORTS_DIR.iterdir():
@@ -95,7 +95,7 @@ def list_reports(limit: int = 12) -> list[dict[str, Any]]:
             continue
         summaries.append(report_summary(report))
     summaries.sort(key=lambda r: r.get("created_at") or "", reverse=True)
-    return summaries[:limit]
+    return summaries if limit is None else summaries[:limit]
 
 
 def delete_report(report_id: str) -> bool:

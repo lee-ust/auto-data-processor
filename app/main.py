@@ -20,6 +20,8 @@ from .config import (
     ALLOWED_EXTENSIONS,
     APP_NAME,
     MAX_UPLOAD_BYTES,
+    MAX_UPLOAD_MB,
+    MAX_ROWS,
     REPORTS_DIR,
     WEB_DIR,
 )
@@ -87,12 +89,12 @@ async def _read_upload_limited(upload: UploadFile) -> tuple[str, bytes]:
         raise DataError("Unsupported file type. Upload a .csv, .tsv, .xlsx, or .xls file.")
     chunks = bytearray()
     while True:
-        chunk = await upload.read(1024 * 1024)
+        chunk = await upload.read(2 * 1024 * 1024)
         if not chunk:
             break
         chunks.extend(chunk)
         if len(chunks) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail="The file is larger than the 50 MB upload limit.")
+            raise HTTPException(status_code=413, detail=f"The file is larger than the {MAX_UPLOAD_MB} MB upload limit.")
     await upload.close()
     if not chunks:
         raise DataError("The uploaded file is empty.")
@@ -179,7 +181,8 @@ async def health():
         "name": APP_NAME,
         "version": __version__,
         "ollama": ollama,
-        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+        "max_upload_mb": MAX_UPLOAD_MB,
+        "max_rows": MAX_ROWS,
         "accepted_extensions": sorted(ALLOWED_EXTENSIONS),
         "ml": {
             "available": True,
@@ -282,9 +285,10 @@ async def create_sample_report(
 
 
 @app.get("/api/reports")
-async def reports_index():
-    items = list_reports(limit=18)
-    return {"reports": items, "total": len(items)}
+async def reports_index(limit: int = 100):
+    items = list_reports(limit=None)
+    safe_limit = max(1, min(int(limit), 500))
+    return {"reports": items[:safe_limit], "total": len(items)}
 
 
 @app.get("/api/reports/{report_id}")

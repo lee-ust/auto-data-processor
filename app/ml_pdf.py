@@ -63,6 +63,7 @@ from .pdf_report import (  # shared editorial system
     _header,
     _leaderboard_table,
     _metric_cards_ml,
+    _ml_metric_table,
     _model_figure_boxes,
     _register_fonts,
     _styles,
@@ -332,6 +333,19 @@ def generate_model_pdf(report: dict[str, Any], directory: Path, output_path: Pat
             ]
         )
     )
+    metric_table = _ml_metric_table(ml, S)
+    if metric_table is not None:
+        story.append(CondPageBreak(140))
+        story.append(Paragraph("Evaluation detail", S["h2"]))
+        story.append(metric_table)
+        story.append(Spacer(1, 3))
+        story.append(
+            Paragraph(
+                "Training values score the fitted winner on the rows it learned from and are optimistic by construction; "
+                "prefer the held-out column when judging generalisation. PR AUC is average precision.",
+                S["note"],
+            )
+        )
     if ml.get("warnings"):
         story.append(Paragraph("Model notes & adjustments", S["h2"]))
         story += _bullets([_esc(w) for w in ml["warnings"][:8]], S, "bullet_small")

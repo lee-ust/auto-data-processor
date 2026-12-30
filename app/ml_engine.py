@@ -16,6 +16,7 @@ import time
 import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable
 
@@ -49,10 +50,13 @@ from sklearn.metrics import (
     average_precision_score,
     balanced_accuracy_score,
     brier_score_loss,
+    cohen_kappa_score,
     confusion_matrix,
     explained_variance_score,
     f1_score,
     log_loss,
+    matthews_corrcoef,
+    max_error,
     mean_absolute_error,
     mean_absolute_percentage_error,
     mean_squared_error,
@@ -66,7 +70,7 @@ from sklearn.naive_bayes import GaussianNB
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.neural_network import MLPClassifier, MLPRegressor
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from sklearn.preprocessing import OneHotEncoder, StandardScaler, label_binarize
 from sklearn.svm import SVC, SVR
 
 from .ingest import infer_kind, profile_dataframe
@@ -77,7 +81,7 @@ logger = logging.getLogger("lumen.ml")
 
 ML_RANDOM_STATE = 42
 ML_TEST_SIZE = 0.2
-ML_MAX_ROWS = 8000
+ML_MAX_ROWS = 20_000
 ML_MIN_ROWS = 30
 ML_MAX_CLASSES = 12
 ML_MIN_CLASS_COUNT = 3
@@ -245,14 +249,14 @@ def _build_model_specs() -> dict[str, dict[str, MLModelSpec]]:
         cls.append(
             MLModelSpec(
                 "xgboost", "XGBoost", "Gradient boosting (XGBoost)", "classification",
-                lambda: XGBClassifier(n_estimators=350, max_depth=4, learning_rate=0.06, subsample=0.9, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=2, tree_method="hist", verbosity=0),
+                lambda: XGBClassifier(n_estimators=350, max_depth=4, learning_rate=0.06, subsample=0.9, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=-1, tree_method="hist", verbosity=0),
                 "regularised boosted trees; often strong on structured tabular data",
             )
         )
         reg.append(
             MLModelSpec(
                 "xgboost", "XGBoost", "Gradient boosting (XGBoost)", "regression",
-                lambda: XGBRegressor(n_estimators=350, max_depth=4, learning_rate=0.06, subsample=0.9, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=2, tree_method="hist", verbosity=0),
+                lambda: XGBRegressor(n_estimators=350, max_depth=4, learning_rate=0.06, subsample=0.9, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=-1, tree_method="hist", verbosity=0),
                 "regularised boosted trees; often strong on structured tabular data",
             )
         )
@@ -260,14 +264,14 @@ def _build_model_specs() -> dict[str, dict[str, MLModelSpec]]:
         cls.append(
             MLModelSpec(
                 "lightgbm", "LightGBM", "Gradient boosting (LightGBM)", "classification",
-                lambda: LGBMClassifier(n_estimators=350, learning_rate=0.06, num_leaves=31, subsample=0.9, subsample_freq=1, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=2, verbosity=-1),
+                lambda: LGBMClassifier(n_estimators=350, learning_rate=0.06, num_leaves=31, subsample=0.9, subsample_freq=1, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=-1, verbosity=-1),
                 "leaf-wise gradient boosting; fast and accurate on larger tabular data",
             )
         )
         reg.append(
             MLModelSpec(
                 "lightgbm", "LightGBM", "Gradient boosting (LightGBM)", "regression",
-                lambda: LGBMRegressor(n_estimators=350, learning_rate=0.06, num_leaves=31, subsample=0.9, subsample_freq=1, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=2, verbosity=-1),
+                lambda: LGBMRegressor(n_estimators=350, learning_rate=0.06, num_leaves=31, subsample=0.9, subsample_freq=1, colsample_bytree=0.9, random_state=ML_RANDOM_STATE, n_jobs=-1, verbosity=-1),
                 "leaf-wise gradient boosting; fast and accurate on larger tabular data",
             )
         )
@@ -446,24 +450,79 @@ def target_capabilities(series: pd.Series, name: str, n_rows: int, meta: dict[st
     return result
 
 
-_OUTCOME_HINTS = (
-    "target", "label", "class", "species", "outcome", "event", "adverse",
-    "diagnosis", "disease", "risk", "churn", "default", "fraud", "survived",
-    "result", "response", "price", "sales", "revenue", "profit", "yield",
-    "rating", "charges",
+_OUTCOME_HINTS_STRONG = (
+    "target", "label", "outcome", "response", "diagnosis", "disease", "survived",
+    "survival", "mortality", "readmission", "churn", "default", "fraud", "price",
+    "sales", "revenue", "profit", "yield", "rating", "charges", "adverse", "species",
+    "class",
 )
-_DESIGN_HINTS = (
-    "treatment", "arm", "group", "sex", "gender", "site", "center", "centre",
-    "clinic", "smoking", "intervention", "dose", "fold", "split", "patient_id",
-    "record_id", "sample_id",
+_OUTCOME_HINTS_MEDIUM = (
+    "result", "status", "risk", "event", "habitat", "diet", "grade", "quality", "score", "segment",
+)
+# Design, identifier and descriptive columns are valid predictors but are rarely
+# the outcome a user wants to predict. These are compared as name tokens, not as
+# arbitrary substrings, so "Pclass" is not mistaken for "class".
+_FEATURE_NAME_HINTS = frozenset(
+    {
+        "pclass", "passenger", "passengerid", "ticket", "cabin", "embarked", "fare",
+        "sex", "gender", "treatment", "arm", "group", "site", "center", "centre",
+        "clinic", "smoking", "intervention", "dose", "fold", "split", "study",
+        "studyname", "region", "zone", "location", "country", "island", "stage",
+        "clutch", "date", "time", "year", "id", "identifier", "code", "key", "index",
+        "row", "name", "sample", "record", "patient",
+    }
 )
 
 
-def _target_priority(name: str, position: int) -> tuple[int, int, int]:
-    lower = name.lower()
-    outcome_hint = any(h in lower for h in _OUTCOME_HINTS)
-    design_hint = any(h in lower for h in _DESIGN_HINTS)
-    return (0 if outcome_hint else 1, 0 if not design_hint else 1, -position)
+def _target_name_tokens(name: str) -> list[str]:
+    """Split camelCase/snake_case names into lowercase alphanumeric tokens."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(name))
+    return re.findall(r"[a-z0-9]+", spaced.lower())
+
+
+def _target_priority(name: str, position: int, n_columns: int) -> tuple[float, int]:
+    """Rank how likely a column is to be a useful prediction target.
+
+    Exact outcome words dominate; fuzzy matching catches common header mangling
+    such as "2urvived" for "survived". Known feature / design names are
+    de-prioritised. For columns without outcome evidence, column position is a
+    small tie-break (many tidy datasets put the target last). When several
+    columns have outcome-like names, the earlier one wins the tie (for example
+    "Habitat" before "Diet"), and position never overrides clear evidence.
+    """
+    tokens = _target_name_tokens(name)
+    token_set = set(tokens)
+    joined = "".join(tokens)
+    feature_hit = bool(token_set & _FEATURE_NAME_HINTS) or joined in _FEATURE_NAME_HINTS
+    strong = [hint for hint in _OUTCOME_HINTS_STRONG if hint in token_set]
+    medium = [hint for hint in _OUTCOME_HINTS_MEDIUM if hint in token_set]
+    score = 0.0
+    hinted = False
+    if strong:
+        score = 12.0
+        hinted = True
+    elif medium:
+        score = 6.0
+        hinted = True
+    elif not feature_hit and len(joined) >= 5:
+        # Fuzzy whole-name matching handles typos/prefixes such as "2urvived"
+        # and singular forms such as "Specie".
+        best_ratio, best_hint = 0.0, None
+        for hint in (*_OUTCOME_HINTS_STRONG, *_OUTCOME_HINTS_MEDIUM):
+            if abs(len(joined) - len(hint)) > 2:
+                continue
+            ratio = SequenceMatcher(None, joined, hint).ratio()
+            if ratio > best_ratio:
+                best_ratio, best_hint = ratio, hint
+        if best_hint is not None and best_ratio >= 0.86:
+            score = 10.0 if best_hint in _OUTCOME_HINTS_STRONG else 5.0
+            hinted = True
+    if feature_hit:
+        score -= 7.0
+    if hinted:
+        return score, -position
+    position_bonus = 2.0 * (position / max(1, n_columns - 1))
+    return score + position_bonus, position
 
 
 def preview_dataset(df: pd.DataFrame) -> dict[str, Any]:
@@ -487,21 +546,25 @@ def preview_dataset(df: pd.DataFrame) -> dict[str, Any]:
                 "suggested_positive_class": caps["suggested_positive_class"],
                 "eligible": bool(caps["eligible_tasks"]),
                 "reason": caps["reason"],
-                "_priority": _target_priority(name, position),
+                "_priority": _target_priority(name, position, len(profile["columns"])),
                 "_position": position,
             }
         )
     eligible_cols = [c for c in columns if c["eligible"]]
     suggested = None
     if eligible_cols:
-        suggested = min(eligible_cols, key=lambda c: c["_priority"])
+        suggested = max(eligible_cols, key=lambda c: c["_priority"])
         suggested_name = suggested["name"]
+        ranked = sorted(eligible_cols, key=lambda c: c["_priority"], reverse=True)
+        for rank, column in enumerate(ranked, start=1):
+            column["suggestion_rank"] = rank
         for c in columns:
             c["suggested"] = c["name"] == suggested_name
     else:
         for c in columns:
             c["suggested"] = False
     for c in columns:
+        c.setdefault("suggestion_rank", None)
         c.pop("_priority", None)
         c.pop("_position", None)
     notes: list[str] = []
@@ -525,6 +588,19 @@ def preview_dataset(df: pd.DataFrame) -> dict[str, Any]:
         "columns": columns,
         "notes": notes,
     }
+
+
+def _categorical_feature_value(value: Any) -> Any:
+    """Return a plain Python string, or np.nan for a missing/empty level."""
+    if value is None:
+        return np.nan
+    try:
+        if bool(pd.isna(value)):
+            return np.nan
+    except (TypeError, ValueError):
+        pass
+    text = _label_value(value)
+    return text if text != "" else np.nan
 
 
 def prepare_ml_data(
@@ -586,18 +662,18 @@ def prepare_ml_data(
 
     source = df[[target] + feature_names].copy()
     rows_before = int(len(source))
-    empty_strings = pd.Series(False, index=source.index)
-    if target_meta["kind"] != "numeric":
-        target_as_text = source[target].astype("string").str.strip()
-        empty_strings = target_as_text.fillna("").eq("")
-        source.loc[empty_strings, target] = pd.NA
     if task == "classification":
-        mask = source[target].notna()
-        X = source.loc[mask, feature_names].reset_index(drop=True)
-        y = source.loc[mask, target].map(_label_value).astype(str).str.strip().reset_index(drop=True)
-        y = y[y != ""]
-        X = X.loc[y.index].reset_index(drop=True)
-        y = y.reset_index(drop=True)
+        # Work with plain Python strings: pandas 3 nullable StringDtype values
+        # (especially pd.NA) break scikit-learn's object-array missing-value mask.
+        nonmissing = source[target].notna().to_numpy(dtype=bool)
+        labels = pd.Series(
+            [_label_value(v) for v in source.loc[nonmissing, target].tolist()],
+            dtype="object",
+            name=target,
+        )
+        keep = labels.ne("").to_numpy(dtype=bool)
+        y = labels.loc[keep].reset_index(drop=True)
+        X = source.loc[nonmissing, feature_names].reset_index(drop=True).loc[keep].reset_index(drop=True)
         counts = y.value_counts()
         if counts.size < 2:
             raise MLDataError("Classification needs at least two classes in the target after removing missing values.")
@@ -613,19 +689,57 @@ def prepare_ml_data(
         class_counts = [{"label": c, "count": int(counts[c])} for c in classes]
     else:
         numeric_y = pd.to_numeric(source[target], errors="coerce")
-        mask = np.isfinite(numeric_y.to_numpy(dtype=float))
+        numeric_values = numeric_y.to_numpy(dtype="float64", na_value=np.nan)
+        mask = np.isfinite(numeric_values)
         X = source.loc[mask, feature_names].reset_index(drop=True)
-        y = pd.Series(numeric_y.loc[mask].to_numpy(dtype=float), name=target)
+        y = pd.Series(numeric_values[mask], name=target)
         classes = []
         class_counts = []
         if y.nunique() < 8 or float(y.std(ddof=0)) <= 0:
             raise MLDataError("The regression target needs at least 8 distinct numeric values and non-zero variance.")
 
-    # Clean infinities and numeric text before imputation.
+    # Normalise feature dtypes before scikit-learn sees them. Pandas 3 keeps
+    # textual columns as nullable StringDtype with pd.NA, and SimpleImputer's
+    # missing-value mask raises "boolean value of NA is ambiguous" on those.
+    # Training therefore uses float64 (NaN for missing) numeric columns and
+    # object-dtype strings (np.nan for missing) categorical columns.
+    X = X.copy()
     for meta in feature_meta:
+        name = meta["name"]
         if meta["kind"] == "numeric":
-            X[meta["name"]] = pd.to_numeric(X[meta["name"]], errors="coerce").replace([np.inf, -np.inf], np.nan)
-    X = X.replace([np.inf, -np.inf], np.nan)
+            values = pd.to_numeric(X[name], errors="coerce").to_numpy(dtype="float64", na_value=np.nan).copy()
+            values[~np.isfinite(values)] = np.nan
+            X[name] = values
+        else:
+            X[name] = pd.Series(
+                [_categorical_feature_value(v) for v in X[name].tolist()],
+                index=X.index,
+                dtype="object",
+            )
+    # A predictor can become completely empty after dropping rows with a
+    # missing target (for example a lab value recorded only when the target is
+    # absent). Remove such columns explicitly rather than letting every
+    # candidate fail inside preprocessing.
+    useful_features: list[dict[str, Any]] = []
+    for meta in feature_meta:
+        name = meta["name"]
+        if bool(X[name].isna().all()):
+            excluded.append(
+                {
+                    "name": name,
+                    "label": meta.get("label") or label_column(name),
+                    "reason": "No observed values after excluding rows with a missing target",
+                }
+            )
+            continue
+        useful_features.append(meta)
+    if len(useful_features) != len(feature_meta):
+        feature_meta = useful_features
+        X = X[[meta["name"] for meta in feature_meta]]
+    if not feature_meta:
+        raise MLDataError(
+            "No usable predictor columns remain after dropping rows with a missing target."
+        )
     if len(X) < ML_MIN_ROWS:
         raise MLDataError(
             f"After removing rows with a missing target, only {len(X)} rows remain; at least {ML_MIN_ROWS} are needed."
@@ -702,6 +816,11 @@ def _classification_metrics(
         "balanced_accuracy": _round(balanced),
         "n_test": n,
     }
+    try:
+        result["mcc"] = _round(matthews_corrcoef(y_test, y_pred))
+        result["cohen_kappa"] = _round(cohen_kappa_score(y_test, y_pred))
+    except Exception:
+        pass
     labels_all = list(range(n_classes))
     if n_classes == 2:
         pos = int(positive_idx if positive_idx is not None else 1)
@@ -729,6 +848,14 @@ def _classification_metrics(
                 "f1_weighted": _round(f1_w),
             }
         )
+        try:
+            tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=labels_all).ravel()
+            if tn + fp > 0:
+                result["specificity"] = _round(tn / (tn + fp))
+            if tn + fn > 0:
+                result["negative_predictive_value"] = _round(tn / (tn + fn))
+        except Exception:
+            pass
         if proba is not None:
             try:
                 result["roc_auc"] = _round(roc_auc_score(y_bin, proba[:, pos]))
@@ -774,6 +901,12 @@ def _classification_metrics(
                 result["log_loss"] = _round(log_loss(y_test, np.clip(proba, 1e-15, 1 - 1e-15), labels=labels_all))
             except Exception:
                 pass
+            try:
+                y_binary = label_binarize(y_test, classes=labels_all)
+                if y_binary.shape[1] == n_classes:
+                    result["average_precision"] = _round(average_precision_score(y_binary, proba, average="macro"))
+            except Exception:
+                pass
         result["metric_scope"] = "macro average"
     return result
 
@@ -792,6 +925,7 @@ def _regression_metrics(y_test: np.ndarray, y_pred: np.ndarray) -> dict[str, Any
         "r2": _round(r2_score(y_test, y_pred)),
         "rmse": _round(math.sqrt(mean_squared_error(y_test, y_pred))),
         "mae": _round(mean_absolute_error(y_test, y_pred)),
+        "max_error": _round(max_error(y_test, y_pred)),
         "mape": mape,
         "median_ae": _round(median_absolute_error(y_test, y_pred)),
         "explained_variance": _round(explained_variance_score(y_test, y_pred)),
@@ -800,6 +934,8 @@ def _regression_metrics(y_test: np.ndarray, y_pred: np.ndarray) -> dict[str, Any
         "target_std": _round(float(np.std(y_test, ddof=1))) if len(y_test) > 1 else None,
         "residual_mean": _round(float(np.mean(residuals))),
         "residual_std": _round(float(np.std(residuals, ddof=1))) if len(residuals) > 1 else None,
+        "residual_p05": _round(float(np.quantile(residuals, 0.05))),
+        "residual_p95": _round(float(np.quantile(residuals, 0.95))),
     }
 
 
@@ -841,6 +977,7 @@ def _fit_and_compare(
     numeric_features: list[str],
     categorical_features: list[str],
     n_rows: int,
+    stop_after_success: int | None = None,
 ) -> tuple[list[dict[str, Any]], Any, str | None, list[dict[str, str]], Pipeline | None]:
     leaderboard: list[dict[str, Any]] = []
     failed: list[dict[str, str]] = []
@@ -849,6 +986,8 @@ def _fit_and_compare(
     best_id: str | None = None
     specs = MODEL_SPECS[task]
     for model_id in model_ids:
+        if stop_after_success is not None and len(leaderboard) >= stop_after_success:
+            break
         spec = specs.get(model_id)
         if spec is None or not _target_limits_ok(spec, n_rows):
             continue
@@ -874,7 +1013,10 @@ def _fit_and_compare(
                 else:
                     metrics = _regression_metrics(y_test, y_pred)
         except Exception as exc:  # some models need more data/classes than others
-            failed.append({"id": spec.id, "name": spec.name, "reason": str(exc)[:240]})
+            reason = " ".join(str(exc).split())[:320] or type(exc).__name__
+            failed.append({"id": spec.id, "name": spec.name, "reason": reason})
+            logger.warning("Model %s (%s) failed for %s task: %s", spec.name, spec.id, task, reason)
+            logger.debug("Candidate traceback", exc_info=True)
             continue
         elapsed = time.perf_counter() - start
         row = {
@@ -884,6 +1026,9 @@ def _fit_and_compare(
             "family": spec.family,
             "cv_mean": _round(cv_mean),
             "cv_std": _round(cv_std),
+            "cv_scores": [_round(float(score)) for score in cv_scores],
+            "cv_min": _round(float(np.min(cv_scores))),
+            "cv_max": _round(float(np.max(cv_scores))),
             "fit_seconds": _round(elapsed, 3),
             "test_metrics": _score_summary(metrics, task),
         }
@@ -1160,7 +1305,8 @@ def train_ml_workflow(
 
     # ---- Model comparison ---------------------------------------------------
     model_ids = list(plan.get("models") or [])
-    allowed_ids = set(available_model_ids(task, rows_used))
+    allowed_list = available_model_ids(task, rows_used)
+    allowed_ids = set(allowed_list)
     model_ids = [mid for mid in model_ids if mid in allowed_ids]
     if len(model_ids) < min(4, len(allowed_ids)):
         for mid in default_model_ids(task, rows_used):
@@ -1171,24 +1317,54 @@ def train_ml_workflow(
     if not model_ids:
         raise MLDataError("No suitable model families are available for this task.")
     model_ids = model_ids[:ML_MAX_MODELS]
+    primary_ids = list(model_ids)
+    # If a planned candidate fails, continue into the remaining validated
+    # catalog until the planned number of successful candidates is reached.
+    backup_ids = [mid for mid in allowed_list if mid not in primary_ids]
+    desired_success = min(len(primary_ids), len(allowed_list))
 
     started_training = time.perf_counter()
     leaderboard, _, best_id, failed_models, best_pipe = _fit_and_compare(
         X_train, X_test, y_train_fit, y_test_fit,
         task=task, classes=classes, positive_idx=positive_idx,
-        model_ids=model_ids, cv=cv, cv_scoring=cv_scoring,
+        model_ids=primary_ids + backup_ids, cv=cv, cv_scoring=cv_scoring,
         numeric_features=numeric_features, categorical_features=categorical_features, n_rows=rows_used,
+        stop_after_success=desired_success,
     )
     train_seconds = time.perf_counter() - started_training
     warnings_list: list[str] = list(plan.get("validation_notes") or [])
     if sample_note:
         warnings_list.append(sample_note)
+    backup_models_used = [
+        {"id": item["id"], "name": item["name"]}
+        for item in [*leaderboard, *failed_models]
+        if item["id"] not in primary_ids
+    ]
+    if backup_models_used:
+        warnings_list.append(
+            "The planned shortlist could not be evaluated in full; Lumen automatically tried backup models "
+            "from the same validated catalog: " + ", ".join(item["name"] for item in backup_models_used) + "."
+        )
     for failed in failed_models:
         warnings_list.append(f"{failed['name']} could not be fitted on this dataset ({failed['reason']}).")
     extra_excluded = list(prepared["excluded"])
-    if best_id is None or best_pipe is None:
+    if best_id is None or best_pipe is None or not leaderboard:
+        reason_parts: list[str] = []
+        seen_reasons: set[str] = set()
+        for failed in failed_models:
+            if failed["reason"] in seen_reasons:
+                continue
+            seen_reasons.add(failed["reason"])
+            reason_parts.append(f"{failed['name']}: {failed['reason']}")
+            if len(reason_parts) >= 3:
+                break
+        attempted_count = len(leaderboard) + len(failed_models)
+        reasons_text = (" " + "; ".join(reason_parts) + ".") if reason_parts else ""
         raise MLDataError(
-            "None of the candidate models could be trained successfully on this dataset. Try a simpler target or more rows."
+            f"None of the {attempted_count} candidate models could be trained on this dataset"
+            + (", including backup candidates." if backup_models_used else ".")
+            + reasons_text
+            + " This usually points to an unusable predictor column or a target with too few examples per class."
         )
     best_spec = MODEL_SPECS[task][best_id]
     best_row = next(row for row in leaderboard if row["id"] == best_id)
@@ -1233,8 +1409,22 @@ def train_ml_workflow(
         else:
             best_metrics = _regression_metrics(y_test_fit, y_pred)
             positive_label = None
+        # Also score the fitted winner on the training split to show the
+        # train-vs-held-out gap. This is descriptive only and never used to
+        # choose the winner.
+        train_pred = best_pipe.predict(X_train)
+        train_proba = (
+            best_pipe.predict_proba(X_train)
+            if (task == "classification" and hasattr(best_pipe, "predict_proba"))
+            else None
+        )
+        if task == "classification":
+            train_metrics = _classification_metrics(y_train_fit, train_pred, train_proba, classes, positive_idx)
+        else:
+            train_metrics = _regression_metrics(y_train_fit, train_pred)
     # Attach test summary to the winning leaderboard row.
     best_row["test_metrics"] = _score_summary(best_metrics, task)
+    best_row["train_metrics"] = _score_summary(train_metrics, task)
 
     # ---- Permutation importance --------------------------------------------
     importance_items, importance_metric, importance_note = _permutation_importance(
@@ -1280,7 +1470,7 @@ def train_ml_workflow(
         "feature_metadata": features,
         "classes": classes,
         "positive_class": positive_label,
-        "lumen_version": "1.2.0",
+        "lumen_version": "1.3.0",
     }
     joblib.dump(artifact_payload, artifact_path, compress=3)
     artifact_size = int(artifact_path.stat().st_size)
@@ -1320,6 +1510,9 @@ def train_ml_workflow(
         "positive_class_source": plan.get("positive_class_source"),
         "planner": plan.get("planner"),
         "models_source": plan.get("models_source"),
+        "planned_models": primary_ids,
+        "backup_models_used": backup_models_used,
+        "failed_models": failed_models,
         "validation_notes": list(plan.get("validation_notes") or []),
         "selection_metric": selection_metric,
         "dataset": {
@@ -1348,9 +1541,11 @@ def train_ml_workflow(
             "cv_std": best_cv_std,
             "fit_seconds": next((r["fit_seconds"] for r in leaderboard if r["id"] == best_id), None),
             "test_metrics": _score_summary(best_metrics, task),
+            "train_metrics": _score_summary(train_metrics, task),
         },
         "leaderboard": leaderboard,
         "metrics": best_metrics,
+        "train_metrics": train_metrics,
         "metrics_cards": cards,
         "feature_importance": {
             "method": "Permutation importance on the held-out test set",

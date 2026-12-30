@@ -8,13 +8,14 @@ Nothing is sent to a cloud. The language model runs through your local Ollama in
 
 ## Highlights
 
-- **CSV, TSV, XLSX and XLS uploads** with delimiter/encoding detection, optional Excel sheet selection, and safe structural cleaning.
+- **CSV, TSV, XLSX and XLS uploads up to 250 MB** with delimiter/encoding detection, optional Excel sheet selection, and safe structural cleaning.
 - **A real local classifier/planner**: `qwen3.5:2b` via Ollama reads a compact data profile, assigns column roles, decides on cleaning flags, and chooses analyses from a curated candidate menu.
 - **Rigorous, transparent statistics**: Welch/Student t-tests, Mann–Whitney U, one-way ANOVA, Kruskal–Wallis, chi-square, Fisher's exact test, Pearson/Spearman correlation, assumption checks, sensitivity analyses, effect sizes, confidence intervals, Holm post-hoc comparisons, and Benjamini–Hochberg FDR correction.
 - **A proper report, not a data dump**: executive summary with headline finding, AI plan and cleaning log, findings, test cards, interactive figures, numeric/categorical/date tables, data dictionary, limitations and next steps.
 - **A designed PDF** with a cover, consistent typography, figures, tables and pagination.
 - **A polished responsive web UI** with drag-and-drop upload, sample datasets, loading stages, recent reports, figure lightbox, and one-click PDF download.
-- **Optional predictive modelling on tabular data**: after loading a file (or later from any report), pick a target and let the local model identify the task and select a diverse shortlist of 5–8 common classifiers or regressors. Lumen compares them with proper preprocessing and cross-validation, picks the winner, evaluates it once on a held-out test set, and produces a model performance section plus a standalone **Model Performance Report PDF**, ROC/AUC and other charts, and a downloadable joblib pipeline. A **Try the model** panel then runs that saved pipeline on a hypothetical record you enter and shows the predicted class with its probabilities, or the estimated numeric value.
+- **Built for larger tables**: uploads up to 250 MB, up to 1,000,000 analysed rows, fast C-engine CSV parsing, and model comparisons that use up to 20,000 sampled rows instead of a small fixed subset.
+- **Optional predictive modelling on tabular data**: after loading a file (or later from any report), pick a target and let the local model identify the task and select a diverse shortlist of 5–8 common classifiers or regressors. Lumen compares them with proper preprocessing and cross-validation, picks the winner, evaluates it once on a held-out test set, and produces a model performance section plus a standalone **Model Performance Report PDF**, ROC/AUC and other charts, and a downloadable joblib pipeline. If a candidate fails, backups from the validated catalog are tried automatically, and the real reasons are retained. A **Try the model** panel then runs the saved pipeline on a hypothetical record and shows the predicted class with its probabilities, or the estimated numeric value. Training-vs-held-out metrics and per-fold CV scores are included.
 
 ## Quick start
 
@@ -22,7 +23,7 @@ The project folder already includes a working Windows virtual environment, two s
 
 1. Make sure Ollama is running (`ollama serve`, or the Ollama desktop app).
 2. Double-click [`start_lumen.bat`](start_lumen.bat). It starts the server and opens `http://127.0.0.1:8000`.
-3. Upload a CSV/Excel file, or choose **Cardiology pilot · CSV** / **Iris study · XLSX** in the upload card. After the preview loads you can optionally switch on **Train a predictive model**, choose a target and task, and run the analysis.
+3. Upload a CSV/Excel file, or choose **Cardiology pilot · CSV** / **Iris study · XLSX** in the upload card. After the preview loads you can optionally switch on **Train a predictive model**, choose a target and task, and run the analysis. Target options are offered in recommended order; you can override the suggestion.
 
 Or start it manually:
 
@@ -50,12 +51,12 @@ If Ollama is stopped or no supported model is installed, Lumen still works using
 
 ### Home
 
-- Drag a file onto the upload card or browse. Supported types: `.csv`, `.tsv`, `.xlsx`, `.xls` up to 50 MB.
+- Drag a file onto the upload card or browse. Supported types: `.csv`, `.tsv`, `.xlsx`, `.xls` up to 250 MB (analysis works on the first 1,000,000 rows, with a warning if the table is larger).
 - Excel workbooks default to their first sheet. Use **Excel options** to enter a sheet name (the second sheet is used if the name is not found, with a warning in the report).
 - Try either built-in synthetic dataset:
   - **Cardiology pilot · CSV** — 180 patients, two treatment arms, cardiometabolic measures and adverse events. The file deliberately includes duplicate rows, a trailing `OVERALL` row, a mostly-empty notes column, and a constant column so cleaning is visible.
   - **Iris study · XLSX** — 120 flowers across three species with a measurement date and an Excel sheet named *Iris measurements*.
-- **Optional predictive model:** once a file or sample is loaded, Lumen previews the columns and offers a target picker. Turn on *Train a predictive model*, choose an eligible target, check or override the automatically detected task (classification or regression), and optionally choose a positive class for binary classification. Leave it off for a statistics-only report.
+- **Optional predictive model:** once a file or sample is loaded, Lumen previews the columns and offers a target picker. Turn on *Train a predictive model*, choose an eligible target (options are ordered by a transparent recommendation score), check or override the automatically detected task (classification or regression), and optionally choose a positive class for binary classification. Leave it off for a statistics-only report.
 - Recent reports are stored locally; use **Open report**, the PDF icon, or the trash icon to remove a report.
 
 ### Report view
@@ -69,13 +70,13 @@ The report is organised into:
 3. **Findings** — cards for tests that survived FDR correction.
 4. **Figures** — chart cards with captions and a click-to-zoom lightbox.
 5. **Statistical tests** — one card per test with summary, test statistic, p-value, FDR q-value, effect size, assumption checks, sensitivity analysis, post-hoc comparisons and the model's rationale.
-6. **Model** — when a predictive model was trained: task/target/best model, four headline metrics, a **Try the model** panel for entering feature values and seeing a prediction, how the winner was chosen, leaderboard, ROC (or predicted-vs-actual) and other figures, class-level results, model notes, and downloads for the standalone model report and joblib artifact. On a report without a model, this section offers a **Train predictive model** form so you can add one later without re-uploading the file.
+6. **Model** — when a predictive model was trained: task/target/best model, four headline metrics, a **Try the model** panel for entering feature values and seeing a prediction, **All evaluation metrics** (additional performance, probability and error statistics, training vs held-out), per-class results, **Cross-validation fold scores**, how the winner was chosen, leaderboard, ROC (or predicted-vs-actual) and other figures, model notes, and downloads for the standalone model report and joblib artifact. On a report without a model, this section offers a **Train predictive model** form so you can add one later without re-uploading the file.
 7. **Data & descriptives** — numeric, categorical and date summaries plus a full data dictionary.
 8. **Method & limitations** — caveats and suggested next steps.
 
 More views: [plan details](docs/screenshots/report-plan-details.png) · [findings](docs/screenshots/report-findings.png) · [figures](docs/screenshots/report-figures.png) · [tests](docs/screenshots/report-tests.png) · [descriptives](docs/screenshots/report-data.png) · [method](docs/screenshots/report-method.png) · [Iris XLSX report](docs/screenshots/iris-top.png) · [mobile report](docs/screenshots/report-mobile-top.png).
 
-Predictive-modelling views: [home model setup](docs/screenshots/home-ml-setup.png) · [classification model report](docs/screenshots/report-model-classification.png) · [try a classification model](docs/screenshots/report-model-try.png) · [try a regression model](docs/screenshots/report-model-try-regression.png) · [model figures](docs/screenshots/report-model-charts.png) · [regression model report](docs/screenshots/report-model-regression.png) · [add a model to an existing report](docs/screenshots/report-model-add.png).
+Predictive-modelling views: [home model setup](docs/screenshots/home-ml-setup.png) · [classification model report](docs/screenshots/report-model-classification.png) · [all evaluation metrics and CV folds](docs/screenshots/report-model-metrics.png) · [try a classification model](docs/screenshots/report-model-try.png) · [try a regression model](docs/screenshots/report-model-try-regression.png) · [model figures](docs/screenshots/report-model-charts.png) · [regression model report](docs/screenshots/report-model-regression.png) · [add a model to an existing report](docs/screenshots/report-model-add.png).
 
 ### PDF
 
@@ -83,8 +84,9 @@ Use **Download PDF** in the masthead or sticky navigation. Example outputs gener
 
 - [Cardiology pilot — sample PDF](docs/sample-report-cardiology.pdf) (14 pages)
 - [Iris morphometrics — sample PDF](docs/sample-report-iris.pdf) (11 pages)
-- [Iris classification — full report with model section](docs/sample-report-iris-classification.pdf) (15 pages) and its [standalone Model Performance Report](docs/sample-model-report-iris-classification.pdf) (6 pages)
-- [Cardiology systolic BP regression — full report with model section](docs/sample-report-cardiology-regression.pdf) (19 pages) and its [standalone Model Performance Report](docs/sample-model-report-cardiology-regression.pdf) (7 pages)
+- [Iris classification — full report with model section](docs/sample-report-iris-classification.pdf) (16 pages) and its [standalone Model Performance Report](docs/sample-model-report-iris-classification.pdf) (7 pages)
+- [Cardiology systolic BP regression — full report with model section](docs/sample-report-cardiology-regression.pdf) (20 pages) and its [standalone Model Performance Report](docs/sample-model-report-cardiology-regression.pdf) (8 pages)
+- [Cardiology adverse-event classification — full report with model section](docs/sample-report-cardiology-classification.pdf) (20 pages) and its [standalone Model Performance Report](docs/sample-model-report-cardiology-classification.pdf) (8 pages)
 
 The main PDF mirrors the web report: cover, executive summary, analysis plan and cleaning, findings, test cards with assumptions, all figures, descriptive tables, an optional predictive-modelling section with leaderboard and model figures, methodology, and appendix data dictionary. It is generated locally with ReportLab; no browser or external conversion service is needed. The standalone **Model Performance Report PDF** focuses only on the ML workflow and is available from the Model section.
 
@@ -207,6 +209,7 @@ Lumen can treat the cleaned table as a supervised tabular machine-learning probl
 - **Classification** is available when the target is categorical/boolean with 2–12 classes and at least 3 examples per class, or an integer-coded numeric column with 2–12 classes and enough examples per class.
 - **Regression** is available when the target is numeric with at least 8 distinct values and non-zero variance.
 - An integer-coded target with 8–12 distinct values can support both tasks. For example, `adverse_event` is classification-only, `systolic_bp` is regression-only, and `follow_up_weeks` (8–16) can be used either way. The preview API and UI return `eligible_tasks` per column.
+- **Target suggestions** are ordered by a transparent, explainable heuristic rather than a hidden model. Outcome-like names score highest (with token matching and fuzzy matching for slightly mangled headers such as `2urvived` → `survived`), known design/feature names are de-prioritised, and column position is only a small tie-break. All eligible columns remain selectable. For example, the latest version recommends `2urvived` over `Pclass`, `Habitat` over `Skeleton` in the Evolution data, and keeps `class` ahead of `habitat` in the mushroom data.
 - **Auto** task mode: Qwen3.5 2B receives target capabilities, class counts and eligible task options, and chooses classification or regression with a reason. If the local model is unavailable or returns an incompatible task, Lumen falls back to the deterministic target-type inference and labels the source honestly (`Local model`, `Rules (heuristic)`, or `Your choice`). A manual user choice always wins; an incompatible manual choice (e.g. regression on a categorical target) returns a clear 400 error rather than silently changing the task.
 - **Positive class** is used only for binary classification. The user can choose it; otherwise the local model proposes the meaningful event class when clear, falling back to the minority class. For multiclass targets, metrics are macro/weighted averages and there is no single positive class.
 
@@ -223,19 +226,20 @@ The model menu contains common, well-understood tabular algorithms. The planner 
 | Instance-based | K-Nearest Neighbours | K-Nearest Neighbours |
 | Probabilistic / neural | Gaussian Naive Bayes, MLP neural network | MLP neural network |
 
-That is 12 classifiers and 13 regressors across 17 distinct algorithm identifiers. XGBoost and LightGBM are used when their packages import successfully; the engine also works without them. To keep comparisons responsive, SVC/SVR/MLP are skipped above 6,000 rows (MLP also needs at least 80 rows), and the whole modelling table is capped at 8,000 rows (a stratified/random sample is used with a note if larger). Up to 12 target classes and a minimum of 30 eligible rows apply.
+That is 12 classifiers and 13 regressors across 17 distinct algorithm identifiers. XGBoost and LightGBM are used when their packages import successfully; the engine also works without them. To keep comparisons responsive, SVC/SVR/MLP are skipped above 6,000 rows (MLP also needs at least 80 rows), and the whole modelling table is capped at **20,000 rows** (a stratified/random sample is used with a note if larger). Up to 12 target classes and a minimum of 30 eligible rows apply.
 
 ### Workflow
 
-1. **Preview / options** — the same clean preparation plus target-capability checks produces eligible targets and suggestions. Old reports can request options via `/api/reports/{id}/ml-options`.
+1. **Preview / options** — the same clean preparation plus target-capability checks produces eligible targets, their recommended order and target/task suggestions. Old reports can request options via `/api/reports/{id}/ml-options`.
 2. **ML planning** — Qwen3.5 2B receives a compact profile of the target, row count, class counts and the model catalog. It returns a JSON plan with `task`, `positive_class`, `task_reason`, 5–8 `models`, and a short rationale. Schema-constrained output plus the deterministic validator prevents invented model IDs; model counts are topped up transparently if needed. Every report records whether the task and shortlist came from the local model, the user, rules, or a mix.
-3. **Feature preparation** — the target is removed from the predictors. Identifiers, constants, ≥50%-missing columns, date/time fields, free text and high-cardinality categoricals (>30 levels) are excluded and listed in the report. Numeric predictors are median-imputed and standardised; categorical predictors are most-frequent-imputed and one-hot encoded (`handle_unknown="ignore"`, rare categories grouped up to 30). Rows with a missing target are dropped and counted. This version does not engineer date features or detect target leakage automatically; exclude predictors that would not be available at prediction time.
+3. **Feature preparation** — the target is removed from the predictors. Identifiers, constants, ≥50%-missing columns, date/time fields, free text and high-cardinality categoricals (>30 levels) are excluded and listed in the report. Before scikit-learn sees the data, numeric predictors are converted to plain `float64` with `NaN` and categorical predictors to plain strings with `NaN`; this removes pandas 3 nullable-dtype `pd.NA` values that break missing-value masks. Columns that become completely empty after target filtering are also removed and disclosed. Numeric predictors are median-imputed and standardised; categorical predictors are most-frequent-imputed and one-hot encoded (`handle_unknown="ignore"`, rare categories grouped up to 30). Rows with a missing target are dropped and counted. This version does not engineer date features or detect target leakage automatically; exclude predictors that would not be available at prediction time.
 4. **Split** — an 80/20 train/test split (random seed 42). Classification uses a stratified split, with the test fraction increased up to 40% for small multiclass targets so every class can be represented. The test set never influences which model wins: selection uses cross-validation scores only; held-out metrics are reported for the winner and, for transparency, for every candidate in the leaderboard.
-5. **Model comparison** — each candidate is a full scikit-learn `Pipeline` (preprocessing + estimator), trained only on the training split. Cross-validation uses stratified folds for classification and ordinary folds for regression: up to 5 folds, reduced when class counts are small. Primary selection score: **ROC AUC** for binary classification, **one-vs-rest macro ROC AUC** for multiclass, and **R²** for regression. All fold scores are reported as mean ± SD. Every candidate is also evaluated on the test set for the leaderboard, but the winner is the highest mean CV score only.
+5. **Model comparison** — each candidate is a full scikit-learn `Pipeline` (preprocessing + estimator), trained only on the training split. Cross-validation uses stratified folds for classification and ordinary folds for regression: up to 5 folds, reduced when class counts are small. Primary selection score: **ROC AUC** for binary classification, **one-vs-rest macro ROC AUC** for multiclass, and **R²** for regression. Fold-by-fold scores, mean and SD are stored and shown in the web report. Every candidate is also evaluated on the test set for the leaderboard, but the winner is the highest mean CV score only. If a planned candidate fails to fit, Lumen automatically tries backup models from the same validated catalog until the planned number of successful comparisons is reached; failure reasons are retained and logged.
 6. **Held-out evaluation** — the winning fitted pipeline is scored on the test set:
-   - Classification: accuracy, balanced accuracy, precision, recall, F1, ROC AUC (positive class for binary; macro OvR for multiclass), average precision, log loss, Brier score (binary), per-class metrics, confusion matrix, and ROC curves.
-   - Regression: R², RMSE, MAE, MAPE (when non-zero targets permit), median absolute error, explained variance, target/residual summaries, predicted-vs-actual scatter, and residual plot.
-7. **Interpretation** — permutation importance is computed on the held-out test set (top 10 shown; original feature names; primary scoring metric), alongside deterministic caveats about causal inference, single-split variance and external validation.
+   - Classification: accuracy, balanced accuracy, precision, recall, F1, ROC AUC (positive class for binary; macro OvR for multiclass), average precision / PR AUC, log loss, Brier score (binary), specificity and negative predictive value (binary), Matthews correlation coefficient, Cohen's kappa, macro/weighted variants, per-class metrics, confusion matrix, and ROC curves.
+   - Regression: R², RMSE, MAE, MAPE (when non-zero targets permit), median absolute error, maximum error, explained variance, target/residual means and standard deviations, residual 5th/95th percentiles, predicted-vs-actual scatter, and residual plot.
+   - The fitted winner is also scored on its training split and shown alongside the held-out result, so the train-vs-test gap is visible.
+7. **Interpretation** — permutation importance is computed on the held-out test set (top 10 shown; original feature names; primary scoring metric), alongside deterministic caveats about causal inference, single-split variance and external validation. An **All evaluation metrics** panel and a **Cross-validation fold scores** panel expose the complete numbers in the web report; the PDFs include a training-vs-held-out **Evaluation detail** table.
 8. **Artifacts** — the winning pipeline and metadata are saved as `models/best_model.joblib`; charts as `charts/ml_*.png`; the standalone `model_report.pdf` and the main-with-model-section `report.pdf` are generated. A report created without ML can gain (or replace) its model later through `POST /api/reports/{id}/model`, which reconstructs the cleaned table from the stored source and cleaning flags.
 
 ### Trying a trained model
@@ -257,8 +261,8 @@ Trying a regression model shows a numeric estimate and the context of the target
 
 ### What the model performance report contains
 
-- **Web Model section / main PDF section**: best model and family, task, target, positive class, task/shortlist sources, local planner latency, headline + summary, four metric cards, an interactive **Try the model** panel (web only), selection methodology, leaderboard, caveats, model notes, excluded predictors, model figures, and download actions.
-- **Standalone Model Performance Report PDF**: navy cover with target/task/best model and headline metrics, model-at-a-glance, approach and leaderboard, all diagnostic figures, interpretation/caveats, feature importance, excluded columns, and a model card.
+- **Web Model section / main PDF section**: best model and family, task, target, positive class, task/shortlist sources, local planner latency, headline + summary, four metric cards, an interactive **Try the model** panel and **All evaluation metrics** detail (web only), **Cross-validation fold scores** (web only), selection methodology, leaderboard, a training-vs-held-out **Evaluation detail** table in the PDF, caveats, model notes, excluded predictors, model figures, and download actions.
+- **Standalone Model Performance Report PDF**: navy cover with target/task/best model and headline metrics, model-at-a-glance, approach and leaderboard, a training-vs-held-out **Evaluation detail** table, all diagnostic figures, interpretation/caveats, feature importance, excluded columns, and a model card.
 - **Figures**: model comparison (CV mean ± SD with held-out test score as diamonds); ROC curves (binary or one-vs-rest with per-class AUC) and confusion matrix for classification; predicted-vs-actual and residuals for regression; permutation-importance chart in both tasks.
 - **Downloads**: standalone model report PDF (`/api/reports/{id}/model-report.pdf`) and the fitted joblib pipeline (`/api/reports/{id}/model.joblib`). Only load a joblib/pickle artifact from a trusted source.
 
@@ -269,8 +273,10 @@ Example real runs on this machine (Qwen3.5 2B selected the models and task with 
 | Iris → `species` (3 classes) | Logistic Regression, Random Forest, Extra Trees, XGBoost, Histogram Gradient Boosting | Logistic Regression (CV ROC AUC 1.000 ± 0.000) | 24 records: accuracy 100%, ROC AUC 1.000, F1 1.000 (synthetic, easy data) |
 | Cardiology → `systolic_bp` (regression) | Ridge, Linear Regression, Random Forest, Extra Trees, Histogram Gradient Boosting | Ridge (CV R² 0.324 ± 0.219) | 36 records: R² 0.480, RMSE 9.48, MAE 7.57, MAPE 5.49% |
 | Cardiology → `adverse_event` (binary) | Random Forest, XGBoost, Histogram Gradient Boosting, Extra Trees, Logistic Regression | Random Forest (CV ROC AUC 0.627 ± 0.089) | 36 records: accuracy 80.6%, ROC AUC 0.289, F1 0.000 for `Yes` — a useful warning about small, imbalanced splits |
+| Penguins LTER → `Species` (3 classes) | Extra Trees, Logistic Regression, Histogram Gradient Boosting, Random Forest, XGBoost | Extra Trees (CV ROC AUC 1.000 ± 0.000) | 69 records: accuracy 100%, ROC AUC 1.000, F1 1.000 |
+| UCI Heart Disease → `num` (5 classes) | Logistic Regression, Random Forest, XGBoost, Histogram Gradient Boosting, Extra Trees | Logistic Regression (CV ROC AUC 0.801 ± 0.018) | 184 records: accuracy 58.7%, ROC AUC 0.833, macro F1 0.313, MCC 0.386 |
 
-The last row is deliberately included: cross-validation can look acceptable while a single small test split performs poorly. Lumen reports both and does not hide the held-out result. ML planning latency was roughly 8–20 s; generation with ML enabled took roughly one to three minutes (64–187 s across runs in this session) because the local model plans the statistics and the ML shortlist sequentially, then candidate models are cross-validated. The UI keeps the analysis running with staged status messages.
+The `adverse_event` row is deliberately included: cross-validation can look acceptable while a single small test split performs poorly. Lumen reports both and does not hide the held-out result. The Penguins and UCI Heart Disease runs at the end are the datasets that previously failed with the generic "None of the candidate models..." message; both now run successfully. ML planning latency was roughly 8–20 s for these runs; generation with ML enabled took roughly one to three minutes for small/medium datasets (83–187 s across runs in this session). Tables that reach the 20,000-row modelling cap can take several minutes because candidate models are cross-validated; the UI keeps the analysis running with staged status messages and an elapsed timer.
 
 Using the downloaded artifact:
 
@@ -354,7 +360,7 @@ print(result.get("probabilities"))   # classification only
 print(result["warnings"])            # imputed fields or extrapolation
 ```
 
-Errors return `{"detail":"..."}` with 400 (bad/unsupported data or invalid target/task), 404 (missing report/artifact), 413 (over 50 MB), or 422 (malformed request). Uploads are capped at 50 MB and analysis at 250,000 rows (the first 250,000 are used with a warning). For an incompatible task, the detail explains why the target cannot be used that way.
+Errors return `{"detail":"..."}` with 400 (bad/unsupported data or invalid target/task), 404 (missing report/artifact), 413 (over 250 MB), or 422 (malformed request). Uploads are capped at 250 MB and analysis at 1,000,000 rows (the first 1,000,000 are used with a warning). For an incompatible task, the detail explains why the target cannot be used that way. If every candidate model fails, the 400 detail includes representative per-model reasons and notes whether backup candidates were tried, instead of only a generic hint.
 
 ## Project layout
 
@@ -378,7 +384,7 @@ auto-data-report/
 ├─ web/                self-contained HTML/CSS/JS frontend + fonts
 ├─ samples/            cardiology_pilot.csv, iris_measurements.xlsx
 ├─ scripts/            make_samples.py, smoke_test.py, evaluate_planner.py, evaluate_ml.py
-├─ tests/              pytest suite (12 tests: test_core.py + test_ml.py)
+├─ tests/              pytest suite (18 tests: test_core.py + test_ml.py)
 ├─ data/reports/       generated reports (source, charts, JSON, PDF)
 ├─ docs/               sample PDFs and UI screenshots
 ├─ start_lumen.bat
@@ -400,7 +406,7 @@ Server port is set in the manual Uvicorn command and in `start_lumen.bat`.
 ## Tests and verification
 
 ```powershell
-# 12 unit/integration tests, with fake planners (no Ollama needed; ML tests train real pipelines):
+# 18 unit/integration tests, with fake planners (no Ollama needed; ML tests train real pipelines):
 .\.venv\Scripts\python.exe -m pytest tests -q
 
 # Real end-to-end smoke test on both samples (uses Ollama; prints a summary and deletes its reports):
@@ -418,15 +424,17 @@ Server port is set in the manual Uvicorn command and in `start_lumen.bat`.
 
 What was verified on this machine:
 
-- Core pytest suite (`test_core.py`, 7 tests): cleaning, rule fallback, fixed-slot statistical plan validation, legacy plan validation, FDR vs `statsmodels`, Welch p-value vs SciPy, chart-spec coverage, JSON serialisability, full sample reports with PDF parsing, XLSX workbook round-trip/analysis.
-- ML pytest suite (`test_ml.py`, 5 tests): preview/target capabilities, task/manual-override rules, classification training with leaderboard/CV selection/ROC/confusion/importance/artifact, regression training with predicted-vs-actual/residuals/metrics/artifact, PDF report generation, model replacement on an existing report, try-model input schemas and predictions for both tasks, imputation/extrapolation warnings, invalid-input errors, and clean errors for incompatible targets/tasks. **12 passed in total.**
-- Live server against the real Qwen3.5 2B model: statistical-only reports, classification at creation (Iris → species), regression at creation (Cardiology → systolic BP) and adding a model after report creation; standalone model reports and main PDFs were generated and parsed. Real showcase metrics are listed above.
-- Real ML report results: Iris Logistic Regression test accuracy 100%, ROC AUC 1.000 on 24 held-out records; Cardiology systolic BP Ridge R² 0.480, RMSE 9.48, MAE 7.57 on 36 held-out records; Cardiology adverse-event Random Forest CV ROC AUC 0.627 vs held-out ROC AUC 0.289 (shown honestly).
+- Core pytest suite (`test_core.py`, 9 tests): cleaning, rule fallback, fixed-slot statistical plan validation, legacy plan validation, FDR vs `statsmodels`, Welch p-value vs SciPy, chart-spec coverage, JSON serialisability, full sample reports with PDF parsing, XLSX workbook round-trip/analysis, CSV encoding/delimiter handling with the C parser, and unlimited report-library listing.
+- ML pytest suite (`test_ml.py`, 9 tests): preview/target capabilities, target ranking, task/manual-override rules, classification training with leaderboard/CV selection/ROC/confusion/importance/artifact, regression training with predicted-vs-actual/residuals/metrics/artifact, pandas-3 nullable string/numeric features with missing values, training the winner's training-split metrics, backup-candidate fallback, all-candidate failure diagnostics, PDF report generation, model replacement on an existing report, try-model input schemas and predictions for both tasks, imputation/extrapolation warnings, invalid-input errors, and clean errors for incompatible targets/tasks. **18 passed in total.**
+- Live server against the real Qwen3.5 2B model: statistical-only reports, classification at creation (Iris → species), regression at creation (Cardiology → systolic BP), adding a model after report creation, and new reports on the previously failing Penguins LTER and UCI Heart Disease datasets; standalone model reports and main PDFs were generated and parsed. Real showcase metrics are listed above.
+- Real ML report results: Iris Logistic Regression test accuracy 100%, ROC AUC 1.000 on 24 held-out records; Cardiology systolic BP Ridge R² 0.480, RMSE 9.48, MAE 7.57 on 36 held-out records; Cardiology adverse-event Random Forest CV ROC AUC 0.627 vs held-out ROC AUC 0.289 (shown honestly). Real target-suggestion checks: Penguins → `Species`, UCI Heart → `num`, Titanic-derived → `2urvived`, Evolution → `Habitat`, mushrooms → `class`.
+- Large-data checks on this machine: a 1,000,100-row × 8-column synthetic CSV (43 MB) was parsed and truncated to 1,000,000 rows in about 2 s; preview took about 26 s; a 20,000-row, 5-model comparison (Logistic Regression, Random Forest, Histogram Gradient Boosting, XGBoost, KNN) finished in about 38 s before PDF composition. A full 1,000,000-row report with ML enabled (20,000 modelled rows, 8 candidates, rules-fallback planning, charts and both PDFs) completed in about 144 s. Exact times vary with hardware, selected models and table width.
 - API checks: health, preview for samples and uploads, ML generation at creation, add-model endpoint, ml-options endpoint, model inputs and predictions for classification and regression, positive-class probabilities, blank-field imputation, extrapolation warnings, invalid numeric/category values, unknown fields, no-model and unknown-report errors, PDF and joblib downloads, report summaries with ML metadata, error cases (bad extension, empty/header-only files, invalid target/task), chart delivery, delete/cleanup.
-- Headless Edge review of home (ML setup via file and sample, ML-off and ML-on flows), a no-model report with training form, ML reports (classification and regression), add-model flow, the **Try the model** panel on classification, regression and binary models (prediction, probability breakdown, blank-field and invalid-input handling, reset, keyboard focus), chart lightbox, and 390/360 px layouts with no page-level horizontal overflow. The UI is self-contained: no CDN/JS libraries; fonts are OFL self-hosted files.
-- PDFs visually reviewed with rendered page images: main report with ML section and standalone Model Performance Report for classification and regression.
+- Report library check: `/api/reports` reports the real total and returns up to 100 newest reports by default. This fixed an older UI/API cap of 18 that made the oldest report appear to disappear once more reports were added; all local reports are now listed.
+- Headless Edge review of home (ML setup via file and sample, ML-off and ML-on flows), target ordering for the problematic datasets, a no-model report with training form, ML reports (classification and regression), add-model flow, new **All evaluation metrics** / **Cross-validation fold scores** details, training-vs-held-out PDF tables, the **Try the model** panel on classification, regression and binary models (prediction, probability breakdown, blank-field and invalid-input handling, reset, keyboard focus), chart lightbox, and 390/360 px layouts with no page-level horizontal overflow. The UI is self-contained: no CDN/JS libraries; fonts are OFL self-hosted files.
+- PDFs visually reviewed with rendered page images: main report with ML section and standalone Model Performance Report for classification and regression, including the new Evaluation detail table.
 
-Things not covered: real OS drag-and-drop/file-picker automation, Firefox/Safari rendering, network drop mid-analysis, model calibration/threshold optimization, per-record prediction explanations, and complex spreadsheet layouts (see limitations).
+Things not covered: real OS drag-and-drop/file-picker automation, Firefox/Safari rendering, network drop mid-analysis, model calibration/threshold optimization, per-record prediction explanations, a full 250 MB upload or Excel workbook at the row limit, and complex spreadsheet layouts (see limitations).
 
 ## Rebuilding the environment
 
@@ -447,13 +455,13 @@ ollama pull qwen3.5:2b
 - **Try the model** is a what-if point calculator for one record. It does not produce prediction intervals, per-record explanations or counterfactual advice, and its probabilities are only as trustworthy as the saved pipeline's validation. Numeric inputs outside the observed range are allowed with a warning rather than blocked; treat those predictions as extrapolations.
 - The ML workflow selects the winner by cross-validation only, but held-out test metrics are also displayed for every candidate in the leaderboard for transparency. Do not pick a different model solely because it happens to look better on the test column; that would make the test set part of selection.
 - The ML feature excludes identifiers, constants, ≥50%-missing fields, date/time fields, free text and >30-level categorical predictors. It does not automatically detect target leakage: remove any feature that would not be known at prediction time (for example, a treatment or follow-up field recorded after the outcome). 
-- ML limits: at least 30 rows; up to 12 target classes with at least 3 examples per class; up to 8,000 rows modelled (a representative sample is drawn above this); SVC/SVR/MLP are skipped above 6,000 rows; 5–8 algorithms are compared per run. Date feature engineering, text modelling, image data, survival/ordinal regression, and multi-label classification are out of scope.
+- ML limits: at least 30 rows; up to 12 target classes with at least 3 examples per class; up to 20,000 rows modelled (a representative sample is drawn above this); SVC/SVR/MLP are skipped above 6,000 rows; 5–8 algorithms are compared per run. Date feature engineering, text modelling, image data, survival/ordinal regression, and multi-label classification are out of scope.
 - The downloaded joblib artifact contains a pickled scikit-learn pipeline. Joblib/pickle files can execute code on load; only load artifacts from sources you trust.
 - It targets ordinary rectangular tables: a single header row followed by observations. Merged cells, multi-row headers, multi-table sheets, heavy spreadsheet formatting, and exotic file layouts are out of scope. Only one sheet is analysed per report (first sheet, or the named sheet).
 - Plans are automated. A 2B model can misclassify a column's semantic role, choose a less useful outcome, or omit a comparison; the schema and deterministic validator guarantee *structural* validity, not subject-matter judgement. The reviewable plan, assumption flags and fallback disclosures are there so a person can check the reasoning.
 - On some runs the model leaves a slot unfilled or repeats a grouping factor. Lumen then completes up to two group, one association and two correlation slots with clearly labelled rules-based choices. Reports with this mixed mode show **Partial rules fallback**.
 - FDR correction applies to the planned, successfully computed tests. It does not cover unplanned or post-hoc comparisons beyond the Holm adjustment shown within significant omnibus tests.
-- Larger tables (above 250,000 rows) are analysed on the first 250,000 with a warning; uploads above 50 MB are rejected.
+- Larger tables (above 1,000,000 rows) are analysed on the first 1,000,000 with a warning; uploads above 250 MB are rejected. CSV/TSV files are decoded from a 2 MB sample before parsing with pandas' C engine; very large Excel workbooks still need to be fully parsed before truncation, so CSV is the better format for large inputs.
 - Charts are static PNGs from matplotlib; there is no in-browser interactive chart editing or data-row browser. The UI has been verified in Chromium-based Edge; other modern browsers should work but were not run here.
 - The bundled datasets are synthetic demonstration data, not real patient/biological records.
 

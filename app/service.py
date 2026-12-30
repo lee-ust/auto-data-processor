@@ -13,7 +13,7 @@ from typing import Any
 import joblib
 
 from .charts import render_charts
-from .config import ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, REPORTS_DIR
+from .config import ALLOWED_EXTENSIONS, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, REPORTS_DIR
 from .ingest import (
     DataError,
     apply_ai_cleaning,
@@ -54,7 +54,7 @@ def _validate_upload(data: bytes, filename: str) -> str:
     if len(data) == 0:
         raise DataError("The uploaded file is empty.")
     if len(data) > MAX_UPLOAD_BYTES:
-        raise DataError("The file is larger than the 50 MB upload limit.")
+        raise DataError(f"The file is larger than the {MAX_UPLOAD_MB} MB upload limit.")
     return filename
 
 

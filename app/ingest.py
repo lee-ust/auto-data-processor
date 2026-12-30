@@ -8,7 +8,7 @@ same data-cleaning decisions are made for every report.
 from __future__ import annotations
 
 import csv
-import io
+import codecs
 import math
 import re
 from dataclasses import dataclass, field
@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .config import ALLOWED_EXTENSIONS, MAX_ROWS, MAX_UPLOAD_BYTES, SPARSE_THRESHOLD
+from .config import ALLOWED_EXTENSIONS, MAX_ROWS, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SPARSE_THRESHOLD
 
 
 class DataError(ValueError):
@@ -114,6 +114,23 @@ def _detect_delimiter(text: str, extension: str) -> str:
         return best
 
 
+def _sniff_text_encoding(path: Path) -> tuple[str, str]:
+    """Detect a text encoding from the first 2 MB and return a decoded sample.
+
+    An incremental decoder tolerates a multibyte character cut off at the end
+    of the sample, so a UTF-8 file is never mistaken for cp1252/latin-1.
+    """
+    with path.open("rb") as handle:
+        sample = handle.read(2 * 1024 * 1024)
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+            return encoding, decoder.decode(sample, final=False)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return "latin-1", sample.decode("latin-1", errors="replace")
+
+
 def read_table(path: Path, filename: str, sheet: str | None = None) -> LoadedTable:
     """Load a CSV/TSV/XLSX/XLS file into a DataFrame without altering values yet."""
     ext = Path(filename).suffix.lower()
@@ -125,7 +142,7 @@ def read_table(path: Path, filename: str, sheet: str | None = None) -> LoadedTab
     if size <= 0:
         raise DataError("The uploaded file is empty.")
     if size > MAX_UPLOAD_BYTES:
-        raise DataError("The file is larger than the 50 MB upload limit.")
+        raise DataError(f"The file is larger than the {MAX_UPLOAD_MB} MB upload limit.")
 
     warnings: list[str] = []
     meta: dict[str, Any] = {
@@ -139,31 +156,34 @@ def read_table(path: Path, filename: str, sheet: str | None = None) -> LoadedTab
     }
 
     if ext in {".csv", ".tsv"}:
-        raw = path.read_bytes()
-        text: str | None = None
-        encoding_used: str | None = None
-        for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
-            try:
-                text = raw.decode(enc)
-                encoding_used = enc
-                break
-            except UnicodeDecodeError:
-                continue
-        if text is None:
-            raise DataError("Could not decode the text file. Save it as UTF-8 and try again.")
-        delimiter = _detect_delimiter(text, ext)
+        encoding_used, sample_text = _sniff_text_encoding(path)
+        delimiter = _detect_delimiter(sample_text, ext)
         meta["encoding"] = encoding_used
         meta["delimiter"] = delimiter
         try:
             df = pd.read_csv(
-                io.StringIO(text),
+                path,
                 sep=delimiter,
-                engine="python",
+                engine="c",
                 on_bad_lines="skip",
                 skip_blank_lines=True,
+                low_memory=False,
+                encoding=encoding_used,
             )
         except Exception as exc:  # pragma: no cover - pandas error wording varies
-            raise DataError(f"Could not parse this text table: {exc}") from exc
+            # The C parser is much faster for large files; fall back to the
+            # Python parser for unusual quoting/dialect combinations it rejects.
+            try:
+                df = pd.read_csv(
+                    path,
+                    sep=delimiter,
+                    engine="python",
+                    on_bad_lines="skip",
+                    skip_blank_lines=True,
+                    encoding=encoding_used,
+                )
+            except Exception:
+                raise DataError(f"Could not parse this text table: {exc}") from exc
         if delimiter not in {",", "\t"}:
             warnings.append(f"Detected a '{delimiter}' delimiter in the text file.")
     else:

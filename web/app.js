@@ -390,7 +390,14 @@
   }
 
   function mlEligibleColumns(options) {
-    return arr(obj(options).columns).filter((c) => c.eligible !== false && arr(c.eligible_tasks).length > 0);
+    return arr(obj(options).columns)
+      .filter((c) => c.eligible !== false && arr(c.eligible_tasks).length > 0)
+      .slice()
+      .sort((a, b) => {
+        const ra = isTrueNumber(a.suggestion_rank) ? Number(a.suggestion_rank) : Number.MAX_SAFE_INTEGER;
+        const rb = isTrueNumber(b.suggestion_rank) ? Number(b.suggestion_rank) : Number.MAX_SAFE_INTEGER;
+        return ra - rb;
+      });
   }
 
   function mlColumnFor(options, name) {
@@ -981,7 +988,7 @@
         el('span', { class: 'dz-icon', 'aria-hidden': 'true', html: '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V16"/></svg>' }),
         el('span', { class: 'dz-title', text: 'Drop your data here' }),
         el('span', { class: 'dz-or' }, 'or ', el('span', { class: 'browse', text: 'browse files' })),
-        el('span', { class: 'dz-meta', id: 'dropzone-meta', text: 'CSV, TSV, XLSX or XLS · up to 50 MB' })
+      el('span', { class: 'dz-meta', id: 'dropzone-meta', text: 'CSV, TSV, XLSX or XLS · up to 250 MB' })
       ),
       el('input', { type: 'file', id: 'file-input', class: 'visually-hidden', tabindex: '-1', 'aria-label': 'Choose a data file', accept: '.csv,.tsv,.xlsx,.xls,text/csv,text/tab-separated-values,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel' }),
       el('div', { class: 'file-ready', id: 'file-ready', hidden: true },
@@ -1125,7 +1132,7 @@
 
   function buildHowItWorks() {
     const steps = [
-      { n: '01', title: 'Upload your table', copy: 'Drop in a CSV, TSV, or Excel workbook up to 50 MB. Files are read by the local service — never sent to a cloud.' },
+      { n: '01', title: 'Upload your table', copy: 'Drop in a CSV, TSV, or Excel workbook up to 250 MB. Files are read by the local service — never sent to a cloud.' },
       { n: '02', title: 'Lumen plans the analysis', copy: 'A local model reads types, labels, and distributions, then proposes roles, comparisons, and tests. Conservative rules fill any gaps.' },
       { n: '03', title: 'Rigour, run', copy: 'Lumen screens assumptions, computes effect sizes and sensitivity checks, and controls false discoveries with Benjamini–Hochberg. Opt in to compare predictive models and explain the winner.' },
       { n: '04', title: 'Read, download, share', copy: 'Scan the findings and figures on screen, then take the typeset PDF with you. Reports stay on this machine until you remove them.' },
@@ -1221,7 +1228,7 @@
   /* ---------- Upload form ---------------------------------------------------- */
   function uploadLimits() {
     const health = obj(state.health);
-    const mb = isTrueNumber(health.max_upload_mb) && Number(health.max_upload_mb) > 0 ? Number(health.max_upload_mb) : 50;
+    const mb = isTrueNumber(health.max_upload_mb) && Number(health.max_upload_mb) > 0 ? Number(health.max_upload_mb) : 250;
     const exts = arr(health.accepted_extensions)
       .filter((x) => typeof x === 'string' && /^\.[a-z0-9]+$/i.test(x))
       .map((x) => x.toLowerCase());
@@ -1229,7 +1236,7 @@
   }
 
   function updateUploadCopy() {
-    // Keeps the dropzone hint in sync with /api/health limits (defaults to 50 MB until it loads).
+    // Keeps the dropzone hint in sync with /api/health limits (defaults to 250 MB until it loads).
     const meta = document.getElementById('dropzone-meta');
     if (!meta) return;
     const { mb, exts } = uploadLimits();
@@ -2169,7 +2176,7 @@
       title: 'Composing your report',
       eyebrow: 'ANALYSIS IN PROGRESS',
       slowAt: 20000,
-      slow: 'Taking a little longer than usual — larger tables and local models can need up to a minute. Your data is still being processed locally.',
+      slow: 'Taking a little longer than usual — larger tables and local models can need a few minutes. Your data is still being processed locally. Keep this tab open.',
       successTitle: 'Your report is ready',
       successEyebrow: 'COMPLETE',
       successLive: 'Your report is ready. Opening it now.',
@@ -2180,7 +2187,7 @@
       title: 'Composing your report',
       eyebrow: 'ANALYSIS IN PROGRESS',
       slowAt: 35000,
-      slow: 'Training and comparing models takes longer than a plain analysis — usually one to three minutes. Your data is still being processed locally. Keep this tab open.',
+      slow: 'Training and comparing models takes longer than a plain analysis — usually one to three minutes, and longer for large tables. Your data is still being processed locally. Keep this tab open.',
       successTitle: 'Your report is ready',
       successEyebrow: 'COMPLETE',
       successLive: 'Your report is ready. Opening it now.',
@@ -2191,7 +2198,7 @@
       title: 'Training a predictive model',
       eyebrow: 'MODEL TRAINING IN PROGRESS',
       slowAt: 25000,
-      slow: 'Training and comparing candidate models can take one to two minutes. Keep this tab open — your data is still being processed locally.',
+      slow: 'Training and comparing candidate models can take several minutes, especially for larger tables. Keep this tab open — your data is still being processed locally.',
       successTitle: 'Your model is ready',
       successEyebrow: 'COMPLETE',
       successLive: 'Your model is ready. Updating the report now.',
@@ -3670,6 +3677,128 @@
     );
   }
 
+  function mlMetricsDetails(ml, task) {
+    const test = obj(ml.metrics);
+    const train = obj(ml.train_metrics);
+    const isRegression = task === 'regression';
+    const positive = nonEmpty(ml.positive_class) ? str(ml.positive_class)
+      : (nonEmpty(test.positive_class) ? str(test.positive_class) : '');
+    const defs = [];
+    if (isRegression) {
+      defs.push(
+        { key: 'r2', label: 'R²', format: 'decimal3' },
+        { key: 'explained_variance', label: 'Explained variance', format: 'decimal3' },
+        { key: 'rmse', label: 'RMSE', format: 'number' },
+        { key: 'mae', label: 'MAE', format: 'number' },
+        { key: 'median_ae', label: 'Median absolute error', format: 'number' },
+        { key: 'max_error', label: 'Maximum error', format: 'number' },
+        { key: 'mape', label: 'MAPE', format: 'percent_plain' },
+        { key: 'target_mean', label: 'Target mean', format: 'number' },
+        { key: 'target_std', label: 'Target standard deviation', format: 'number' },
+        { key: 'residual_mean', label: 'Residual mean', format: 'number' },
+        { key: 'residual_std', label: 'Residual standard deviation', format: 'number' },
+        { key: 'residual_p05', label: 'Residual 5th percentile', format: 'number' },
+        { key: 'residual_p95', label: 'Residual 95th percentile', format: 'number' }
+      );
+    } else {
+      const suffix = positive ? '' : ' (macro)';
+      defs.push(
+        { key: 'accuracy', label: 'Accuracy', format: 'percent' },
+        { key: 'balanced_accuracy', label: 'Balanced accuracy', format: 'percent' },
+        { key: 'precision', label: 'Precision' + suffix, format: 'percent' },
+        { key: 'recall', label: 'Recall' + suffix, format: 'percent' },
+        { key: 'f1', label: 'F1 score' + suffix, format: 'percent' },
+        { key: 'roc_auc', label: 'ROC AUC' + suffix, format: 'number' },
+        { key: 'average_precision', label: 'Average precision (PR AUC)' + suffix, format: 'number' },
+        { key: 'log_loss', label: 'Log loss', format: 'number' }
+      );
+      if (positive) {
+        defs.push(
+          { key: 'f1_macro', label: 'F1 (macro)', format: 'percent' },
+          { key: 'roc_auc_macro', label: 'ROC AUC (macro)', format: 'number' }
+        );
+      } else {
+        defs.push(
+          { key: 'f1_weighted', label: 'F1 (weighted)', format: 'percent' },
+          { key: 'roc_auc_weighted', label: 'ROC AUC (weighted)', format: 'number' }
+        );
+      }
+      if (isTrueNumber(test.brier) || isTrueNumber(train.brier)) defs.push({ key: 'brier', label: 'Brier score', format: 'number' });
+      if (isTrueNumber(test.specificity) || isTrueNumber(train.specificity)) defs.push({ key: 'specificity', label: 'Specificity', format: 'percent' });
+      if (isTrueNumber(test.negative_predictive_value) || isTrueNumber(train.negative_predictive_value)) {
+        defs.push({ key: 'negative_predictive_value', label: 'Negative predictive value', format: 'percent' });
+      }
+      defs.push(
+        { key: 'mcc', label: 'Matthews correlation coefficient', format: 'number' },
+        { key: 'cohen_kappa', label: "Cohen's kappa", format: 'number' }
+      );
+    }
+    const rows = defs.filter((d) => isTrueNumber(test[d.key]) || isTrueNumber(train[d.key]));
+    if (!rows.length) return null;
+    const hasTrain = Object.keys(train).length > 0;
+    const table = el('table', { class: 'mini-table ml-metrics-table' },
+      el('caption', { class: 'visually-hidden', text: 'Additional evaluation metrics for training and the held-out test set' }),
+      el('thead', {}, el('tr', {},
+        el('th', { scope: 'col', text: 'Metric' }),
+        hasTrain ? el('th', { scope: 'col', class: 'num', text: 'Training' }) : null,
+        el('th', { scope: 'col', class: 'num', text: 'Held-out test' })
+      )),
+      el('tbody', {}, rows.map((d) => el('tr', {},
+        el('td', { text: d.label }),
+        hasTrain ? el('td', { class: 'num', text: formatMetricValue(train[d.key], d.format) }) : null,
+        el('td', { class: 'num', text: formatMetricValue(test[d.key], d.format) })
+      )))
+    );
+    let meaning = '';
+    if (isRegression) {
+      meaning = 'Errors are on the original target scale. MAPE is omitted when too many target values are zero.';
+    } else if (positive) {
+      meaning = 'Precision, recall, F1, ROC AUC and PR AUC describe the positive class “' + positive + '”. Macro variants are listed separately.';
+    } else {
+      meaning = 'No positive class was selected, so precision, recall, F1, ROC AUC and PR AUC are macro averages across classes. Weighted variants are listed separately.';
+    }
+    return el('details', { class: 'ml-details', id: 'ml-all-metrics' },
+      mlDetailSummary('chart', 'All evaluation metrics', 'Additional performance, probability and error statistics'),
+      el('div', { class: 'ml-details-body' },
+        el('div', { class: 'ml-detail-block' },
+          el('p', { class: 'mini-label', text: 'COMPLETE METRIC SET' }),
+          el('div', { class: 'table-scroll', tabindex: '0', role: 'region', 'aria-label': 'Additional model evaluation metrics' }, table),
+          el('p', { class: 'ml-board-note' }, icon('info', 14), el('span', { text: meaning }))
+        ),
+        hasTrain ? el('p', { class: 'ml-scope' }, icon('info', 14), el('span', { text: 'Training values score the fitted winner on the rows it learned from and are optimistic by construction. Prefer the held-out column when judging generalisation.' })) : null
+      )
+    );
+  }
+
+  function mlCvDetails(ml) {
+    const rows = arr(ml.leaderboard).filter((row) => row && typeof row === 'object' && arr(row.cv_scores).length);
+    if (!rows.length) return null;
+    const foldCount = Math.max(...rows.map((row) => arr(row.cv_scores).length));
+    const headers = [el('th', { scope: 'col', text: 'Model' })];
+    for (let i = 1; i <= foldCount; i += 1) headers.push(el('th', { scope: 'col', class: 'num', text: 'Fold ' + i }));
+    headers.push(el('th', { scope: 'col', class: 'num', text: 'Mean ± SD' }));
+    const table = el('table', { class: 'mini-table ml-cv-table' },
+      el('caption', { class: 'visually-hidden', text: 'Cross-validation fold scores for every compared model' }),
+      el('thead', {}, el('tr', {}, headers)),
+      el('tbody', {}, rows.map((row) => {
+        const scores = arr(row.cv_scores);
+        const cells = [el('td', { text: nonEmpty(row.name) ? str(row.name) : str(row.id, 'Model') })];
+        for (let i = 0; i < foldCount; i += 1) cells.push(el('td', { class: 'num', text: fixedNum(scores[i], 3) }));
+        cells.push(el('td', { class: 'num', text: fixedNum(row.cv_mean, 3) + (isTrueNumber(row.cv_std) ? ' ± ' + fixedNum(row.cv_std, 3) : '') }));
+        return el('tr', {}, cells);
+      }))
+    );
+    return el('details', { class: 'ml-details', id: 'ml-cv-folds' },
+      mlDetailSummary('chart', 'Cross-validation fold scores', 'Every fold used to select the winning model'),
+      el('div', { class: 'ml-details-body' },
+        el('div', { class: 'ml-detail-block' },
+          el('div', { class: 'table-scroll', tabindex: '0', role: 'region', 'aria-label': 'Cross-validation fold scores by model' }, table),
+          el('p', { class: 'ml-board-note' }, icon('info', 14), el('span', { text: 'Each fold holds out a different part of the training split. Mean and SD summarise these fold scores; the held-out test set is not included here.' }))
+        )
+      )
+    );
+  }
+
   function buildMlResults(report, ml) {
     const isRegression = str(ml.task).toLowerCase() === 'regression';
     const task = isRegression ? 'regression' : 'classification';
@@ -3791,7 +3920,9 @@
     }
 
     const details = [
+      mlMetricsDetails(ml, task),
       mlPerClassDetails(ml, task),
+      mlCvDetails(ml),
       mlFeaturesDetails(ml),
       mlCaveatsDetails(ml),
     ].filter(Boolean);
@@ -4271,7 +4402,7 @@
       form.append(chooser, errorBox,
         el('div', { class: 'ml-train-actions' },
           submit,
-          el('p', { class: 'ml-train-hint' }, icon('clock', 14), el('span', { text: 'Runs locally · usually one to two minutes' }))
+      el('p', { class: 'ml-train-hint' }, icon('clock', 14), el('span', { text: 'Runs locally · can take several minutes for large tables' }))
         ),
         statusEl
       );
@@ -4349,7 +4480,7 @@
       fileName: subject,
       note: 'Target: ' + (ui && nonEmpty(ui.targetLabel) ? ui.targetLabel : payload.target) + ' · ' + (ui && ui.taskText ? ui.taskText : 'Auto'),
       mode: 'train',
-      mlNote: 'Lumen is comparing candidate models, then evaluating the winner on a held-out test set. This can take one to two minutes.',
+      mlNote: 'Lumen is comparing candidate models, then evaluating the winner on a held-out test set. This can take several minutes, especially for larger tables.',
     });
     try {
       const updated = await fetchJson('/api/reports/' + encodeURIComponent(reportId) + '/model', {

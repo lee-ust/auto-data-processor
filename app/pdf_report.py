@@ -1202,6 +1202,81 @@ def _leaderboard_table(ml: dict[str, Any], S: dict[str, ParagraphStyle]) -> Tabl
     return table
 
 
+def _ml_metric_table(ml: dict[str, Any], S: dict[str, ParagraphStyle]) -> Table | None:
+    """Training-vs-held-out table for the metrics beyond the four headline cards."""
+    task = ml.get("task")
+    test = ml.get("metrics") or {}
+    train = ml.get("train_metrics") or {}
+    positive = ml.get("positive_class") or test.get("positive_class") or ""
+
+    defs: list[tuple[str, str, str]] = []
+    if task == "regression":
+        defs = [
+            ("R²", "r2", "decimal3"),
+            ("Explained variance", "explained_variance", "decimal3"),
+            ("RMSE", "rmse", "number"),
+            ("MAE", "mae", "number"),
+            ("Median absolute error", "median_ae", "number"),
+            ("Maximum error", "max_error", "number"),
+            ("MAPE", "mape", "percent_plain"),
+            ("Target mean", "target_mean", "number"),
+            ("Target standard deviation", "target_std", "number"),
+            ("Residual mean", "residual_mean", "number"),
+            ("Residual standard deviation", "residual_std", "number"),
+            ("Residual 5th percentile", "residual_p05", "number"),
+            ("Residual 95th percentile", "residual_p95", "number"),
+        ]
+    elif task == "classification":
+        suffix = "" if positive else " (macro)"
+        defs = [
+            ("Accuracy", "accuracy", "percent"),
+            ("Balanced accuracy", "balanced_accuracy", "percent"),
+            ("Precision" + suffix, "precision", "percent"),
+            ("Recall" + suffix, "recall", "percent"),
+            ("F1 score" + suffix, "f1", "percent"),
+            ("ROC AUC" + suffix, "roc_auc", "decimal3"),
+            ("Average precision (PR AUC)" + suffix, "average_precision", "decimal3"),
+            ("Log loss", "log_loss", "number"),
+        ]
+        if positive:
+            defs += [("F1 (macro)", "f1_macro", "percent"), ("ROC AUC (macro)", "roc_auc_macro", "decimal3")]
+        else:
+            defs += [("F1 (weighted)", "f1_weighted", "percent"), ("ROC AUC (weighted)", "roc_auc_weighted", "decimal3")]
+        extra = [
+            ("Brier score", "brier", "number"),
+            ("Specificity", "specificity", "percent"),
+            ("Negative predictive value", "negative_predictive_value", "percent"),
+        ]
+        for label, key, fmt in extra:
+            if test.get(key) is not None or train.get(key) is not None:
+                defs.append((label, key, fmt))
+        defs += [
+            ("Matthews correlation coefficient", "mcc", "number"),
+            ("Cohen's kappa", "cohen_kappa", "number"),
+        ]
+
+    rows = [
+        (label, key, fmt)
+        for label, key, fmt in defs
+        if test.get(key) is not None or train.get(key) is not None
+    ]
+    has_train = bool(train)
+    if not rows:
+        return None
+    headers = ["Metric"] + (["Training"] if has_train else []) + ["Held-out test"]
+    data: list[list[Any]] = [
+        [_cell(h, S["cell_header_center"] if i else S["cell_header"]) for i, h in enumerate(headers)]
+    ]
+    for label, key, fmt in rows:
+        cells = [_cell(_esc(label), S["cell"])]
+        if has_train:
+            cells.append(_cell(_ml_value(train.get(key), fmt), S["cell_center"]))
+        cells.append(_cell(_ml_value(test.get(key), fmt), S["cell_center"]))
+        data.append(cells)
+    widths = [CONTENT_W - (240 if has_train else 120)] + ([120] if has_train else []) + [120]
+    return _data_table(data, widths, S)
+
+
 def _model_figure_boxes(
     charts: list[dict[str, Any]], charts_dir: Path, S: dict[str, ParagraphStyle], *, max_h: int = 262
 ) -> list[Table]:
@@ -1319,6 +1394,17 @@ def _section_ml(report: dict[str, Any], S: dict[str, ParagraphStyle], charts_dir
         )
     )
     out.append(Spacer(1, 7))
+    metric_table = _ml_metric_table(ml, S)
+    if metric_table is not None:
+        out.append(CondPageBreak(140))
+        out.append(Paragraph("Evaluation detail", S["h2"]))
+        out.append(metric_table)
+        out.append(Paragraph(
+            "Training values score the fitted winner on the rows it learned from and are optimistic by construction; "
+            "prefer the held-out column when judging generalisation. PR AUC is average precision.",
+            S["note"],
+        ))
+        out.append(Spacer(1, 7))
     out.append(Paragraph("Reading the model", S["h2"]))
     caveats = narrative.get("caveats") or []
     if caveats:

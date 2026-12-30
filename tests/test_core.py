@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -24,7 +25,7 @@ from app.ingest import (
 from app.llm import normalize_plan
 from app.samples import ensure_samples
 from app.stats_engine import run_analysis
-from app.storage import delete_report, load_report
+from app.storage import delete_report, list_reports, load_report
 
 
 def _synthetic_frame() -> pd.DataFrame:
@@ -357,3 +358,34 @@ def test_iris_workbook_roundtrip_and_analysis(monkeypatch):
         assert any(d["column"] == "measurement_date" for d in report["descriptives"]["datetime"])
     finally:
         delete_report(report["id"])
+
+
+def test_text_reader_handles_bom_semicolons_and_cp1252(tmp_path):
+    semicolon = tmp_path / "semicolon.csv"
+    semicolon.write_bytes("name;value\ncafé;1\n".encode("utf-8-sig"))
+    loaded = read_table(semicolon, "semicolon.csv")
+    assert loaded.meta["encoding"] == "utf-8-sig"
+    assert loaded.meta["delimiter"] == ";"
+    assert list(loaded.df.columns) == ["name", "value"]
+    assert loaded.df.iloc[0, 0] == "café"
+
+    windows = tmp_path / "windows.csv"
+    windows.write_bytes("name,value\ncafé,2\n".encode("cp1252"))
+    loaded_windows = read_table(windows, "windows.csv")
+    assert loaded_windows.meta["encoding"] == "cp1252"
+    assert loaded_windows.df.iloc[0, 0] == "café"
+
+
+def test_report_library_listing_can_return_all_reports(monkeypatch, tmp_path):
+    monkeypatch.setattr("app.storage.REPORTS_DIR", tmp_path)
+    for i, title in enumerate(["Oldest", "Middle", "Newest"], start=1):
+        folder = tmp_path / f"{i:012x}"
+        folder.mkdir()
+        (folder / "report.json").write_text(
+            json.dumps({"id": folder.name, "report_title": title, "created_at": f"2026-01-0{i}T00:00:00+00:00"}),
+            encoding="utf-8",
+        )
+    limited = list_reports(limit=2)
+    assert [item["report_title"] for item in limited] == ["Newest", "Middle"]
+    everything = list_reports(limit=None)
+    assert [item["report_title"] for item in everything] == ["Newest", "Middle", "Oldest"]

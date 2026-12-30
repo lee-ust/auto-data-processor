@@ -2396,6 +2396,8 @@ dialog.lightbox[open] { animation: riseIn 0.3s var(--ease) both; }
 .ml-detail-block .mini-label { margin-bottom: 7px; }
 .ml-perclass-table { min-width: 560px; }
 .ml-confusion-table { min-width: 360px; }
+.ml-metrics-table { min-width: 460px; }
+.ml-cv-table { min-width: 620px; }
 .ml-cm-label { font-weight: 700; color: var(--ink); white-space: nowrap; }
 .ml-feature-cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 28px; }
 .ml-feature-col { min-width: 0; }
